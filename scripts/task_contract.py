@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -18,6 +19,7 @@ DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 META_LINE_RE = re.compile(r"^-\s*([A-Za-z][A-Za-z0-9-]*):\s*(.*)$")
 
 PLACEHOLDER_VALUES = {"", "-", "n/a", "na", "tbd", "todo", "无", "待定"}
+RESERVED_EVIDENCE_NAMES = {"e2e-results.json", "manual-signoff.json"}
 VALID_VERIFY_MODES = {"e2e", "manual"}
 VALID_STATUSES = {"PASS", "FAIL"}
 
@@ -51,6 +53,17 @@ def is_placeholder(value: str) -> bool:
     return value.strip().lower() in PLACEHOLDER_VALUES
 
 
+def is_valid_iso_date(value: str) -> bool:
+    text = value.strip()
+    if not DATE_RE.match(text):
+        return False
+    try:
+        datetime.date.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
 def parse_metadata(text: str) -> Dict[str, str]:
     """解析文档顶部连续的 `- Key: Value` 元数据行。"""
     meta: Dict[str, str] = {}
@@ -63,8 +76,7 @@ def parse_metadata(text: str) -> Dict[str, str]:
         match = META_LINE_RE.match(line)
         if not match:
             break
-        key, val = match.group(1), match.group(2).strip()
-        meta[key] = val
+        meta[match.group(1)] = match.group(2).strip()
     return meta
 
 
@@ -72,26 +84,20 @@ def _split_table_row(line: str) -> List[str]:
     stripped = line.strip()
     if stripped.startswith("|"):
         stripped = stripped[1:]
-    if stripped.endswith("|"):
+    if stripped.endswith("|") and not stripped.endswith(r"\|"):
         stripped = stripped[:-1]
-    return [cell.strip() for cell in stripped.split("|")]
+    return [cell.strip().replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", stripped)]
 
 
 def _is_separator_row(cells: List[str]) -> bool:
-    if not cells:
-        return False
-    return all(bool(re.fullmatch(r":?-{3,}:?", cell)) for cell in cells)
+    return bool(cells) and all(bool(re.fullmatch(r":?-{3,}:?", cell)) for cell in cells)
 
 
 def parse_table(text: str, heading: str) -> Tuple[List[str], List[Dict[str, str]], Optional[str]]:
     """解析指定 `## <heading>` 小节下的首个 Markdown 管道表格。"""
     lines = text.splitlines()
     target = f"## {heading}"
-    start_idx: Optional[int] = None
-    for idx, raw_line in enumerate(lines):
-        if raw_line.strip() == target:
-            start_idx = idx + 1
-            break
+    start_idx = next((idx + 1 for idx, line in enumerate(lines) if line.strip() == target), None)
     if start_idx is None:
         return [], [], f"缺少章节 '## {heading}'"
 
@@ -129,8 +135,7 @@ def parse_req_ids(cell: str) -> Tuple[List[str], Optional[str]]:
     invalid = [tok for tok in tokens if not REQ_ID_RE.match(tok)]
     if invalid:
         return [], f"非法 REQ 编号: {', '.join(invalid)}"
-    deduped = sorted(set(tokens))
-    return deduped, None
+    return sorted(set(tokens)), None
 
 
 def load_acceptance_items(path: Path, heading: str) -> Tuple[List[AcceptanceItem], List[str]]:
@@ -217,13 +222,15 @@ def resolve_safe_evidence(task_dir: Path, raw_rel: str, label: str) -> Tuple[Opt
     if ".." in rel_path.parts:
         return None, f"{label}: 禁止使用上级目录跳转路径 '{rel_text}'"
 
-    root = task_dir.resolve()
+    evidence_root = (task_dir / "evidence").resolve()
     candidate = (task_dir / rel_path).resolve()
     try:
-        candidate.relative_to(root)
+        rel_inside = candidate.relative_to(evidence_root)
     except ValueError:
-        return None, f"{label}: 证据路径越界到任务目录之外 '{rel_text}'"
+        return None, f"{label}: 证据文件必须位于 evidence/ 目录内 '{rel_text}'"
 
+    if len(rel_inside.parts) == 1 and rel_inside.name in RESERVED_EVIDENCE_NAMES:
+        return None, f"{label}: 禁止将结果清单文件本身作为证据 '{rel_text}'"
     if not candidate.is_file():
         return None, f"{label}: 证据文件不存在 '{rel_text}'"
     if candidate.stat().st_size == 0:
@@ -241,16 +248,76 @@ def _load_json_dict(path: Path, label: str) -> Tuple[Optional[dict], Optional[st
     return data, None
 
 
+def _load_result_map(
+    json_path: Path,
+    mode: str,
+    expected: bool,
+    ac_map: Dict[str, AcceptanceItem],
+    errors: List[str],
+) -> Tuple[Optional[dict], Dict[str, dict]]:
+    results: Dict[str, dict] = {}
+    filename = json_path.name
+    if not expected:
+        if json_path.is_file():
+            errors.append(f"04-acceptance.md 无 {mode} 条目，但存在多余的 evidence/{filename}")
+        return None, results
+
+    if not json_path.is_file():
+        errors.append(f"缺少 evidence/{filename}")
+        return None, results
+
+    data, err = _load_json_dict(json_path, f"evidence/{filename}")
+    if err or data is None:
+        if err:
+            errors.append(err)
+        return None, results
+
+    raw_results = data.get("results")
+    if not isinstance(raw_results, list):
+        errors.append(f"evidence/{filename} 字段 results 必须是数组")
+        return data, results
+
+    for idx, entry in enumerate(raw_results, start=1):
+        if not isinstance(entry, dict):
+            errors.append(f"{filename} 第 {idx} 项必须是对象")
+            continue
+        ac_id = str(entry.get("ac_id", "")).strip()
+        if ac_id not in ac_map:
+            errors.append(f"{filename} 包含未在 04-acceptance.md 登记的 AC-ID: '{ac_id}'")
+            continue
+        if ac_map[ac_id].verify != mode:
+            errors.append(f"{filename} 不应包含非 {mode} 条目: {ac_id}")
+            continue
+        if ac_id in results:
+            errors.append(f"{filename} 存在重复结果: {ac_id}")
+            continue
+        results[ac_id] = entry
+    return data, results
+
+
 def _md_escape(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ").strip()
 
 
-def render_e2e_report(task_dir: Path) -> Tuple[Optional[str], List[str], bool]:
-    """根据 `04-acceptance.md` 与 `evidence/` 确定性渲染 `05-e2e-report.md`。
+def _record_evidence(
+    task_dir: Path,
+    ac_id: str,
+    raw_rel: str,
+    errors: List[str],
+    evidence_rows: List[str],
+) -> str:
+    ev_path, path_err = resolve_safe_evidence(task_dir, raw_rel, ac_id)
+    if path_err or ev_path is None:
+        if path_err:
+            errors.append(path_err)
+        return f"`{_md_escape(raw_rel or '-')}` (无效)"
+    norm_rel = Path(raw_rel).as_posix()
+    evidence_rows.append(f"| {ac_id} | `{norm_rel}` | {ev_path.stat().st_size} | `{sha256_file(ev_path)}` |")
+    return f"`{norm_rel}`"
 
-    返回 `(report_markdown, errors, all_pass)`。
-    `report_markdown` 在结构可解析时仍会生成（用于查看 FAIL 报告）；若基础契约损坏则返回 None。
-    """
+
+def render_e2e_report(task_dir: Path) -> Tuple[Optional[str], List[str], bool]:
+    """根据 `04-acceptance.md` 与 `evidence/` 确定性渲染 `05-e2e-report.md`。"""
     acceptance_path = task_dir / "04-acceptance.md"
     items, parse_errors = load_acceptance_items(acceptance_path, "验收清单")
     if parse_errors:
@@ -258,201 +325,92 @@ def render_e2e_report(task_dir: Path) -> Tuple[Optional[str], List[str], bool]:
 
     errors: List[str] = []
     ac_map = {item.ac_id: item for item in items}
-    e2e_expected = {item.ac_id for item in items if item.verify == "e2e"}
-    manual_expected = {item.ac_id for item in items if item.verify == "manual"}
+    has_e2e = any(item.verify == "e2e" for item in items)
+    has_manual = any(item.verify == "manual" for item in items)
+
+    e2e_data, e2e_results = _load_result_map(
+        task_dir / "evidence" / "e2e-results.json", "e2e", has_e2e, ac_map, errors
+    )
+    _, manual_results = _load_result_map(
+        task_dir / "evidence" / "manual-signoff.json", "manual", has_manual, ac_map, errors
+    )
 
     runner = "manual"
     command = "-"
     executed_at = "N/A (仅人工验收)"
-    e2e_results: Dict[str, dict] = {}
-    manual_results: Dict[str, dict] = {}
-
-    e2e_json_path = task_dir / "evidence" / "e2e-results.json"
-    if e2e_expected:
-        if not e2e_json_path.is_file():
-            errors.append("缺少 evidence/e2e-results.json")
-        else:
-            data, err = _load_json_dict(e2e_json_path, "evidence/e2e-results.json")
-            if err:
-                errors.append(err)
-            elif data is not None:
-                runner = str(data.get("runner", "")).strip()
-                command = str(data.get("command", "")).strip()
-                executed_at = str(data.get("executed_at", "")).strip()
-                if not runner:
-                    errors.append("evidence/e2e-results.json 缺少非空字段 runner")
-                    runner = "MISSING"
-                if not command:
-                    errors.append("evidence/e2e-results.json 缺少非空字段 command")
-                    command = "MISSING"
-                if not executed_at:
-                    errors.append("evidence/e2e-results.json 缺少非空字段 executed_at")
-                    executed_at = "MISSING"
-
-                raw_results = data.get("results")
-                if not isinstance(raw_results, list):
-                    errors.append("evidence/e2e-results.json 字段 results 必须是数组")
-                else:
-                    for idx, entry in enumerate(raw_results, start=1):
-                        if not isinstance(entry, dict):
-                            errors.append(f"e2e-results.json 第 {idx} 项必须是对象")
-                            continue
-                        ac_id = str(entry.get("ac_id", "")).strip()
-                        if ac_id not in ac_map:
-                            errors.append(f"e2e-results.json 包含未在 04-acceptance.md 登记的 AC-ID: '{ac_id}'")
-                            continue
-                        if ac_map[ac_id].verify != "e2e":
-                            errors.append(f"e2e-results.json 不应包含 manual 条目: {ac_id}")
-                            continue
-                        if ac_id in e2e_results:
-                            errors.append(f"e2e-results.json 存在重复结果: {ac_id}")
-                            continue
-                        e2e_results[ac_id] = entry
-    elif e2e_json_path.is_file():
-        errors.append("04-acceptance.md 无 e2e 条目，但存在多余的 evidence/e2e-results.json")
-
-    manual_json_path = task_dir / "evidence" / "manual-signoff.json"
-    if manual_expected:
-        if not manual_json_path.is_file():
-            errors.append("存在 manual 验收项，但缺少 evidence/manual-signoff.json")
-        else:
-            data, err = _load_json_dict(manual_json_path, "evidence/manual-signoff.json")
-            if err:
-                errors.append(err)
-            elif data is not None:
-                raw_results = data.get("results")
-                if not isinstance(raw_results, list):
-                    errors.append("evidence/manual-signoff.json 字段 results 必须是数组")
-                else:
-                    for idx, entry in enumerate(raw_results, start=1):
-                        if not isinstance(entry, dict):
-                            errors.append(f"manual-signoff.json 第 {idx} 项必须是对象")
-                            continue
-                        ac_id = str(entry.get("ac_id", "")).strip()
-                        if ac_id not in ac_map:
-                            errors.append(f"manual-signoff.json 包含未在 04-acceptance.md 登记的 AC-ID: '{ac_id}'")
-                            continue
-                        if ac_map[ac_id].verify != "manual":
-                            errors.append(f"manual-signoff.json 不应包含 e2e 条目: {ac_id}")
-                            continue
-                        if ac_id in manual_results:
-                            errors.append(f"manual-signoff.json 存在重复结果: {ac_id}")
-                            continue
-                        manual_results[ac_id] = entry
-    elif manual_json_path.is_file():
-        errors.append("04-acceptance.md 无 manual 条目，但存在多余的 evidence/manual-signoff.json")
+    if has_e2e and e2e_data is not None:
+        meta_vals = {}
+        for field in ("runner", "command", "executed_at"):
+            val = str(e2e_data.get(field, "")).strip()
+            if not val:
+                errors.append(f"evidence/e2e-results.json 缺少非空字段 {field}")
+                val = "MISSING"
+            meta_vals[field] = val
+        runner, command, executed_at = meta_vals["runner"], meta_vals["command"], meta_vals["executed_at"]
 
     alignment_rows: List[str] = []
     evidence_rows: List[str] = []
-    passed = 0
-    failed = 0
-    missing = 0
+    counts = {"PASS": 0, "FAIL": 0, "MISSING": 0}
 
     for item in items:
         reqs = ", ".join(item.req_ids)
-        if item.verify == "e2e":
-            entry = e2e_results.get(item.ac_id)
-            if entry is None:
-                errors.append(f"{item.ac_id}: 缺少 E2E 执行结果")
-                missing += 1
-                alignment_rows.append(
-                    f"| {item.ac_id} | {reqs} | {_md_escape(item.description)} | e2e | MISSING | - | 缺少 E2E 执行结果 |"
-                )
-                continue
-
-            status = str(entry.get("status", "")).strip().upper()
-            if status not in VALID_STATUSES:
-                errors.append(f"{item.ac_id}: 非法状态 '{entry.get('status')}'（仅允许 PASS/FAIL）")
-                status = "INVALID"
-                missing += 1
-            elif status == "PASS":
-                passed += 1
-            else:
-                failed += 1
-
-            log_rel = str(entry.get("log", "")).strip()
-            log_path, path_err = resolve_safe_evidence(task_dir, log_rel, item.ac_id)
-            if path_err:
-                errors.append(path_err)
-                evidence_cell = f"`{_md_escape(log_rel or '-')}` (无效)"
-            else:
-                assert log_path is not None
-                digest = sha256_file(log_path)
-                size_bytes = log_path.stat().st_size
-                norm_rel = Path(log_rel).as_posix()
-                evidence_cell = f"`{norm_rel}`"
-                evidence_rows.append(f"| {item.ac_id} | `{norm_rel}` | {size_bytes} | `{digest}` |")
-
-            summary = _md_escape(str(entry.get("summary", "-")).strip() or "-")
+        entry = (e2e_results if item.verify == "e2e" else manual_results).get(item.ac_id)
+        if entry is None:
+            label = "E2E 执行结果" if item.verify == "e2e" else "人工验收签收记录"
+            errors.append(f"{item.ac_id}: 缺少{label}")
+            counts["MISSING"] += 1
             alignment_rows.append(
-                f"| {item.ac_id} | {reqs} | {_md_escape(item.description)} | e2e | {status} | {evidence_cell} | {summary} |"
+                f"| {item.ac_id} | {reqs} | {_md_escape(item.description)} | {item.verify} | MISSING | - | 缺少{label} |"
             )
+            continue
+
+        status = str(entry.get("status", "")).strip().upper()
+        if status not in VALID_STATUSES:
+            errors.append(f"{item.ac_id}: 非法状态 '{entry.get('status')}'（仅允许 PASS/FAIL）")
+            status = "INVALID"
+            counts["MISSING"] += 1
         else:
-            entry = manual_results.get(item.ac_id)
-            if entry is None:
-                errors.append(f"{item.ac_id}: 缺少人工验收签收记录")
-                missing += 1
-                alignment_rows.append(
-                    f"| {item.ac_id} | {reqs} | {_md_escape(item.description)} | manual | MISSING | - | 缺少人工验收签收记录 |"
-                )
-                continue
+            counts[status] += 1
 
-            status = str(entry.get("status", "")).strip().upper()
-            if status not in VALID_STATUSES:
-                errors.append(f"{item.ac_id}: 非法状态 '{entry.get('status')}'（仅允许 PASS/FAIL）")
-                status = "INVALID"
-                missing += 1
-            elif status == "PASS":
-                passed += 1
-            else:
-                failed += 1
-
+        if item.verify == "e2e":
+            ev_rel = str(entry.get("log", "")).strip()
+            detail = str(entry.get("summary", "-")).strip() or "-"
+        else:
             verified_by = str(entry.get("verified_by", "")).strip()
             verified_at = str(entry.get("verified_at", "")).strip()
             if is_placeholder(verified_by):
                 errors.append(f"{item.ac_id}: manual 签收缺少有效 verified_by")
-            if not DATE_RE.match(verified_at):
-                errors.append(f"{item.ac_id}: manual 签收 verified_at 须为 YYYY-MM-DD，收到 '{verified_at}'")
-
+            if not is_valid_iso_date(verified_at):
+                errors.append(f"{item.ac_id}: manual 签收 verified_at 须为有效日期 YYYY-MM-DD，收到 '{verified_at}'")
             ev_rel = str(entry.get("evidence", "")).strip()
-            ev_path, path_err = resolve_safe_evidence(task_dir, ev_rel, item.ac_id)
-            if path_err:
-                errors.append(path_err)
-                evidence_cell = f"`{_md_escape(ev_rel or '-')}` (无效)"
-            else:
-                assert ev_path is not None
-                digest = sha256_file(ev_path)
-                size_bytes = ev_path.stat().st_size
-                norm_rel = Path(ev_rel).as_posix()
-                evidence_cell = f"`{norm_rel}`"
-                evidence_rows.append(f"| {item.ac_id} | `{norm_rel}` | {size_bytes} | `{digest}` |")
-
             summary_text = str(entry.get("summary", "")).strip()
             detail = f"签收: {verified_by} ({verified_at})"
             if summary_text:
                 detail = f"{detail}; {summary_text}"
-            alignment_rows.append(
-                f"| {item.ac_id} | {reqs} | {_md_escape(item.description)} | manual | {status} | {evidence_cell} | {_md_escape(detail)} |"
-            )
+
+        evidence_cell = _record_evidence(task_dir, item.ac_id, ev_rel, errors, evidence_rows)
+        alignment_rows.append(
+            f"| {item.ac_id} | {reqs} | {_md_escape(item.description)} | {item.verify} | {status} | {evidence_cell} | {_md_escape(detail)} |"
+        )
 
     total = len(items)
-    all_pass = not errors and failed == 0 and missing == 0 and passed == total
+    all_pass = not errors and counts["FAIL"] == 0 and counts["MISSING"] == 0 and counts["PASS"] == total
     overall = "PASS" if all_pass else "FAIL"
-    acceptance_digest = sha256_file(acceptance_path)
+    task_name = task_dir.resolve().name
 
     report_lines = [
-        f"# 05 E2E 验收报告（{task_dir.name}）",
+        f"# 05 E2E 验收报告（{task_name}）",
         "",
         "> 本文件由 `scripts/generate-e2e-report.py` 根据 `04-acceptance.md` 与 `evidence/` 自动生成，**严禁手工编辑**。",
         "",
         "## 执行摘要",
         "",
         f"- Overall: **{overall}**",
-        f"- Total: {total} | Passed: {passed} | Failed: {failed} | Missing: {missing}",
+        f"- Total: {total} | Passed: {counts['PASS']} | Failed: {counts['FAIL']} | Missing: {counts['MISSING']}",
         f"- Runner: `{_md_escape(runner)}`",
         f"- Command: `{_md_escape(command)}`",
         f"- Executed-At: `{_md_escape(executed_at)}`",
-        f"- Acceptance-SHA256: `{acceptance_digest}`",
+        f"- Acceptance-SHA256: `{sha256_file(acceptance_path)}`",
         "",
         "## 验收项与 E2E 结果对照表",
         "",

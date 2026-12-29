@@ -7,7 +7,7 @@ import argparse
 from pathlib import Path
 import subprocess
 import sys
-from typing import List, Set
+from typing import Dict, List, Set
 
 import task_contract
 
@@ -66,41 +66,67 @@ def extract_task_dir_name(rel_path: str) -> str | None:
     return None
 
 
+def _check_approval_meta(
+    filename: str,
+    meta: Dict[str, str],
+    expected_status: str,
+    by_key: str,
+    at_key: str,
+    errors: List[str],
+) -> None:
+    if meta.get("Status") != expected_status:
+        errors.append(f"{filename} 状态必须为 {expected_status}，当前: '{meta.get('Status', '')}'")
+    if task_contract.is_placeholder(meta.get(by_key, "")):
+        errors.append(f"{filename} 缺少有效的 {by_key}")
+    if not task_contract.is_valid_iso_date(meta.get(at_key, "")):
+        errors.append(f"{filename} {at_key} 须为有效日期 YYYY-MM-DD，当前: '{meta.get(at_key, '')}'")
+
+
+def _check_task_id_meta(filename: str, meta: Dict[str, str], task_name: str, errors: List[str]) -> None:
+    if meta.get("Task-ID") != task_name:
+        errors.append(f"{filename} Task-ID 必须与目录名 '{task_name}' 一致，当前: '{meta.get('Task-ID', '')}'")
+
+
+def _verify_task_list(task_dirs: List[Path], repo_root: Path) -> int:
+    failed = False
+    for task_dir in task_dirs:
+        label = task_dir.relative_to(repo_root)
+        errs = verify_task(task_dir)
+        if errs:
+            failed = True
+            print(f"[FAIL] {label}", file=sys.stderr)
+            for err in errs:
+                print(f"  - {err}", file=sys.stderr)
+        else:
+            print(f"[PASS] {label}")
+    return 1 if failed else 0
+
+
 def verify_task(task_dir: Path) -> List[str]:
     errors: List[str] = []
     if not task_dir.is_dir():
         return [f"任务目录不存在: {task_dir}"]
 
-    for name in REQUIRED_FILES:
-        if not (task_dir / name).is_file():
-            errors.append(f"缺少必需文件: {name}")
-    if errors:
+    task_name = task_dir.resolve().name
+    if not task_contract.TASK_DIR_RE.match(task_name):
+        errors.append(f"任务目录名 '{task_name}' 不符合 <id>-<slug> 规范")
+
+    missing = [name for name in REQUIRED_FILES if not (task_dir / name).is_file()]
+    if missing:
+        errors.extend(f"缺少必需文件: {name}" for name in missing)
         return errors
 
     # 1. 01-clarification.md 人工确认检查
-    clar_text = (task_dir / "01-clarification.md").read_text(encoding="utf-8")
-    clar_meta = task_contract.parse_metadata(clar_text)
-    if clar_meta.get("Status") != "Confirmed":
-        errors.append(f"01-clarification.md 状态必须为 Confirmed，当前: '{clar_meta.get('Status', '')}'")
-    if task_contract.is_placeholder(clar_meta.get("Confirmed-By", "")):
-        errors.append("01-clarification.md 缺少有效的 Confirmed-By")
-    if not task_contract.DATE_RE.match(clar_meta.get("Confirmed-At", "")):
-        errors.append(
-            f"01-clarification.md Confirmed-At 须为 YYYY-MM-DD，当前: '{clar_meta.get('Confirmed-At', '')}'"
-        )
+    clar_meta = task_contract.parse_metadata((task_dir / "01-clarification.md").read_text(encoding="utf-8"))
+    _check_task_id_meta("01-clarification.md", clar_meta, task_name, errors)
+    _check_approval_meta("01-clarification.md", clar_meta, "Confirmed", "Confirmed-By", "Confirmed-At", errors)
 
     # 2. 02-requirements.md 人工冻结与 REQ/AC 校验
     req_path = task_dir / "02-requirements.md"
     req_text = req_path.read_text(encoding="utf-8")
     req_meta = task_contract.parse_metadata(req_text)
-    if req_meta.get("Status") != "Approved":
-        errors.append(f"02-requirements.md 状态必须为 Approved，当前: '{req_meta.get('Status', '')}'")
-    if task_contract.is_placeholder(req_meta.get("Approved-By", "")):
-        errors.append("02-requirements.md 缺少有效的 Approved-By")
-    if not task_contract.DATE_RE.match(req_meta.get("Approved-At", "")):
-        errors.append(
-            f"02-requirements.md Approved-At 须为 YYYY-MM-DD，当前: '{req_meta.get('Approved-At', '')}'"
-        )
+    _check_task_id_meta("02-requirements.md", req_meta, task_name, errors)
+    _check_approval_meta("02-requirements.md", req_meta, "Approved", "Approved-By", "Approved-At", errors)
 
     req_headers, req_rows, req_table_err = task_contract.parse_table(req_text, "需求清单")
     req_ids: Set[str] = set()
@@ -142,6 +168,7 @@ def verify_task(task_dir: Path) -> List[str]:
 
     # 3. 03-execution-plan.md TASK->REQ 覆盖检查
     exec_text = (task_dir / "03-execution-plan.md").read_text(encoding="utf-8")
+    _check_task_id_meta("03-execution-plan.md", task_contract.parse_metadata(exec_text), task_name, errors)
     exec_headers, exec_rows, exec_table_err = task_contract.parse_table(exec_text, "执行步骤")
     if exec_table_err:
         errors.append(f"03-execution-plan.md: {exec_table_err}")
@@ -183,6 +210,7 @@ def verify_task(task_dir: Path) -> List[str]:
     acc_path = task_dir / "04-acceptance.md"
     acc_text = acc_path.read_text(encoding="utf-8")
     acc_meta = task_contract.parse_metadata(acc_text)
+    _check_task_id_meta("04-acceptance.md", acc_meta, task_name, errors)
     if acc_meta.get("Status") not in {"Frozen", "Approved"}:
         errors.append(
             f"04-acceptance.md 状态必须为 Frozen 或 Approved，当前: '{acc_meta.get('Status', '')}'"
@@ -246,17 +274,7 @@ def cmd_all(repo_root: Path) -> int:
         print("docs/tasks/ 暂无归档任务目录，校验通过。")
         return 0
 
-    failed = False
-    for task_dir in task_dirs:
-        errs = verify_task(task_dir)
-        if errs:
-            failed = True
-            print(f"[FAIL] {task_dir.relative_to(repo_root)}", file=sys.stderr)
-            for err in errs:
-                print(f"  - {err}", file=sys.stderr)
-        else:
-            print(f"[PASS] {task_dir.relative_to(repo_root)}")
-    return 1 if failed else 0
+    return _verify_task_list(task_dirs, repo_root)
 
 
 def cmd_single(task_dir: Path) -> int:
@@ -308,18 +326,7 @@ def cmd_pr_gate(repo_root: Path, base: str, head: str, labels_csv: str) -> int:
         )
         return 1
 
-    failed = False
-    for name in touched_tasks:
-        task_dir = repo_root / "docs" / "tasks" / name
-        errs = verify_task(task_dir)
-        if errs:
-            failed = True
-            print(f"[FAIL] docs/tasks/{name}", file=sys.stderr)
-            for err in errs:
-                print(f"  - {err}", file=sys.stderr)
-        else:
-            print(f"[PASS] docs/tasks/{name}")
-    return 1 if failed else 0
+    return _verify_task_list([repo_root / "docs" / "tasks" / name for name in touched_tasks], repo_root)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -13,11 +13,6 @@ import task_contract
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="生成确定性 05-e2e-report.md")
     parser.add_argument("task_dir", help="任务目录路径（如 docs/tasks/0001-user-login）")
-    parser.add_argument(
-        "--allow-fail",
-        action="store_true",
-        help="即使存在 FAIL 项也以退出码 0 结束（仅用于调试生成失败报告）",
-    )
     args = parser.parse_args(argv)
 
     task_dir = Path(args.task_dir)
@@ -39,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not all_pass:
         print("报告已生成，但存在未通过（FAIL）的验收项。", file=sys.stderr)
-        return 0 if args.allow_fail else 1
+        return 1
 
     print("所有验收项均已通过，报告校验一致。")
     return 0

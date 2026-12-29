@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -368,6 +369,127 @@ class TaskGatesTest(unittest.TestCase):
                 content = (created / name).read_text(encoding="utf-8")
                 self.assertIn("0007-demo-task", content)
                 self.assertNotIn("{{TASK_ID}}", content)
+
+    def test_e2e_sh_updates_report_even_when_runner_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp) / "repo"
+            (fake_repo / "scripts").mkdir(parents=True)
+            for name in ("e2e.sh", "generate-e2e-report.py", "task_contract.py"):
+                shutil.copy2(SCRIPTS_DIR / name, fake_repo / "scripts" / name)
+            task_dir = fake_repo / "docs" / "tasks" / "0001-e2e-runner"
+            _create_valid_task(task_dir)
+
+            runner = fake_repo / "scripts" / "e2e-project.sh"
+            _write(
+                runner,
+                """#!/usr/bin/env bash
+set -euo pipefail
+TASK_DIR="$1"
+MODE="${MOCK_E2E_MODE:-pass}"
+echo "mock run: $MODE" > "$TASK_DIR/evidence/AC-01.log"
+STATUS="PASS"
+RC=0
+if [ "$MODE" = "fail" ]; then
+  STATUS="FAIL"
+  RC=1
+fi
+cat > "$TASK_DIR/evidence/e2e-results.json" <<JSON
+{
+  "runner": "mock",
+  "command": "./scripts/e2e-project.sh $TASK_DIR",
+  "executed_at": "2026-12-29T12:00:00Z",
+  "results": [
+    {"ac_id": "AC-01", "status": "$STATUS", "log": "evidence/AC-01.log", "summary": "$MODE"}
+  ]
+}
+JSON
+exit "$RC"
+""",
+            )
+            runner.chmod(0o755)
+
+            pass_env = os.environ.copy()
+            pass_env["MOCK_E2E_MODE"] = "pass"
+            pass_proc = subprocess.run(
+                ["bash", str(fake_repo / "scripts" / "e2e.sh"), str(task_dir)],
+                capture_output=True,
+                text=True,
+                env=pass_env,
+            )
+            self.assertEqual(pass_proc.returncode, 0, pass_proc.stderr)
+            self.assertIn("Overall: **PASS**", (task_dir / "05-e2e-report.md").read_text(encoding="utf-8"))
+
+            fail_env = os.environ.copy()
+            fail_env["MOCK_E2E_MODE"] = "fail"
+            fail_proc = subprocess.run(
+                ["bash", str(fake_repo / "scripts" / "e2e.sh"), str(task_dir)],
+                capture_output=True,
+                text=True,
+                env=fail_env,
+            )
+            self.assertNotEqual(fail_proc.returncode, 0)
+            self.assertIn("Overall: **FAIL**", (task_dir / "05-e2e-report.md").read_text(encoding="utf-8"))
+
+    def test_rejects_evidence_outside_subdir_or_reserved_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task_dir = Path(tmp) / "0001-bad-evidence"
+            _create_valid_task(task_dir)
+            results_path = task_dir / "evidence" / "e2e-results.json"
+
+            for bad_path in ("04-acceptance.md", "evidence/e2e-results.json"):
+                data = json.loads(results_path.read_text(encoding="utf-8"))
+                data["results"][0]["log"] = bad_path
+                results_path.write_text(json.dumps(data), encoding="utf-8")
+                res = _run_py(GENERATE_SCRIPT, str(task_dir))
+                self.assertNotEqual(res.returncode, 0, f"应拒绝路径: {bad_path}")
+
+    def test_escaped_pipe_in_acceptance_description(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task_dir = Path(tmp) / "0001-pipe"
+            _create_valid_task(task_dir)
+            for name in ("02-requirements.md", "04-acceptance.md"):
+                p = task_dir / name
+                p.write_text(
+                    p.read_text(encoding="utf-8").replace("正确凭证登录成功", r"支持 A \| B 格式"),
+                    encoding="utf-8",
+                )
+            gen = _run_py(GENERATE_SCRIPT, str(task_dir))
+            self.assertEqual(gen.returncode, 0, gen.stderr)
+            verify = _run_py(VERIFY_SCRIPT, "--task", str(task_dir))
+            self.assertEqual(verify.returncode, 0, verify.stderr)
+
+    def test_rejects_invalid_dir_name_task_id_and_calendar_date(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_dir = Path(tmp) / "login-fix"
+            _create_valid_task(bad_dir)
+            res_dir = _run_py(VERIFY_SCRIPT, "--task", str(bad_dir))
+            self.assertNotEqual(res_dir.returncode, 0)
+            self.assertIn("不符合 <id>-<slug> 规范", res_dir.stderr)
+
+            good_dir = Path(tmp) / "0001-meta-check"
+            _create_valid_task(good_dir)
+            p1 = good_dir / "01-clarification.md"
+            p1.write_text(
+                p1.read_text(encoding="utf-8")
+                .replace("- Task-ID: 0001-meta-check", "- Task-ID: 9999-wrong")
+                .replace("2026-12-29", "2026-99-99"),
+                encoding="utf-8",
+            )
+            res_meta = _run_py(VERIFY_SCRIPT, "--task", str(good_dir))
+            self.assertNotEqual(res_meta.returncode, 0)
+            self.assertIn("Task-ID", res_meta.stderr)
+            self.assertIn("2026-99-99", res_meta.stderr)
+
+    def test_generate_report_from_relative_dot_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task_dir = Path(tmp) / "docs" / "tasks" / "0003-rel-dot"
+            _create_valid_task(task_dir)
+            gen = _run_py(GENERATE_SCRIPT, ".", cwd=task_dir)
+            self.assertEqual(gen.returncode, 0, gen.stderr)
+            report = (task_dir / "05-e2e-report.md").read_text(encoding="utf-8")
+            self.assertIn("# 05 E2E 验收报告（0003-rel-dot）", report)
+            verify = _run_py(VERIFY_SCRIPT, "--all", "--repo-root", tmp)
+            self.assertEqual(verify.returncode, 0, verify.stderr)
 
     @staticmethod
     def _git(cwd: Path, *args: str) -> None:

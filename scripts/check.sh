@@ -11,14 +11,7 @@ for sh_file in scripts/*.sh; do
 done
 
 echo "[2/5] Python 语法检查..."
-PY_FILES=()
-for py_file in scripts/*.py scripts/tests/*.py; do
-  [ -f "$py_file" ] || continue
-  PY_FILES+=("$py_file")
-done
-if [ "${#PY_FILES[@]}" -gt 0 ]; then
-  python3 -m py_compile "${PY_FILES[@]}"
-fi
+find scripts -name '*.py' -exec python3 -m py_compile {} +
 
 echo "[3/5] 门禁脚本单元测试..."
 python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v

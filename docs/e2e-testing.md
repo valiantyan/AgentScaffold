@@ -26,7 +26,6 @@
       "ac_id": "AC-01",
       "status": "PASS",
       "log": "evidence/AC-01.log",
-      "duration_ms": 1234,
       "summary": "登录成功并跳转首页"
     }
   ]
@@ -37,7 +36,7 @@
 - `executed_at` 为必填非空时间戳（报告生成完全依赖该字段，**严禁**使用当前系统时间，确保报告可逐字节重现）。
 - `results` 中每条 `ac_id` 必须唯一且存在于 `04-acceptance.md` 中，禁止遗漏或塞入未登记的 ID。
 - `status` 仅接受 `"PASS"` 或 `"FAIL"`；任一非 `PASS` 均会导致校验失败。
-- `log` 必须是相对于 `<task-dir>` 的安全相对路径（禁止绝对路径和 `..` 越界），文件必须真实存在且**非空**。
+- `log` 必须是位于 `<task-dir>/evidence/` 目录内的安全相对路径（禁止绝对路径、`..` 越界，以及指向 `e2e-results.json` 或 `manual-signoff.json` 自身），文件必须真实存在且**非空**。
 
 ### `evidence/manual-signoff.json`（仅当存在经批准的 `verify: manual` 条目时必需）
 
@@ -59,7 +58,7 @@
 约束：
 - 默认所有 `AC-xx` 必须为 `e2e`；**仅在 `02-requirements.md` 与 `04-acceptance.md` 冻结阶段经人工显式批准**、且填写非占位 `人工豁免理由` 时，才允许标记为 `manual`。
 - **严禁 Agent 自行将 `e2e` 降级为 `manual`**；`verify-tasks.py` 会直接拦截 `02` 与 `04` 的任何不一致。
-- `evidence` 必须为 `<task-dir>` 内真实存在的非空相对路径文件。
+- `evidence` 必须为 `<task-dir>/evidence/` 内真实存在的非空相对路径文件（同样禁止指向 `e2e-results.json` 或 `manual-signoff.json` 自身）。
 
 ## 3. 防伪校验机制
 

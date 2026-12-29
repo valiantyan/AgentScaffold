@@ -22,9 +22,10 @@ fi
 
 mkdir -p "$TASK_DIR/evidence"
 
+RUNNER_RC=0
 PROJECT_RUNNER="$REPO_ROOT/scripts/e2e-project.sh"
 if [ -x "$PROJECT_RUNNER" ]; then
-  "$PROJECT_RUNNER" "$TASK_DIR"
+  "$PROJECT_RUNNER" "$TASK_DIR" || RUNNER_RC=$?
 elif [ ! -f "$TASK_DIR/evidence/e2e-results.json" ] && [ ! -f "$TASK_DIR/evidence/manual-signoff.json" ]; then
   cat >&2 <<EOF
 尚未接入项目 E2E 执行器（scripts/e2e-project.sh），且 $TASK_DIR/evidence/ 下无执行结果 JSON。
@@ -35,4 +36,9 @@ EOF
   exit 1
 fi
 
-python3 "$REPO_ROOT/scripts/generate-e2e-report.py" "$TASK_DIR"
+REPORT_RC=0
+python3 "$REPO_ROOT/scripts/generate-e2e-report.py" "$TASK_DIR" || REPORT_RC=$?
+
+if [ "$RUNNER_RC" -ne 0 ] || [ "$REPORT_RC" -ne 0 ]; then
+  exit 1
+fi
