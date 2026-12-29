@@ -1,0 +1,17 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "release-type": "simple",
+  "changelog-sections": [
+    { "type": "feat", "section": "新功能 (Features)" },
+    { "type": "fix", "section": "缺陷修复 (Bug Fixes)" },
+    { "type": "perf", "section": "性能优化 (Performance)" },
+    { "type": "refactor", "section": "重构 (Refactoring)", "hidden": false },
+    { "type": "docs", "section": "文档 (Documentation)", "hidden": true },
+    { "type": "chore", "section": "杂项 (Chores)", "hidden": true },
+    { "type": "test", "section": "测试 (Tests)", "hidden": true },
+    { "type": "ci", "section": "持续集成 (CI)", "hidden": true }
+  ],
+  "packages": {
+    ".": {}
+  }
+}

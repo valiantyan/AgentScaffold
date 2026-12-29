@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$#" -ne 1 ]; then
+  echo "用法: ./scripts/e2e.sh <task-dir>" >&2
+  echo "示例: ./scripts/e2e.sh docs/tasks/0001-user-login" >&2
+  exit 1
+fi
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TASK_DIR="$1"
+
+if [ ! -d "$TASK_DIR" ]; then
+  echo "错误: 任务目录不存在: $TASK_DIR" >&2
+  exit 1
+fi
+
+if [ ! -f "$TASK_DIR/04-acceptance.md" ]; then
+  echo "错误: 缺少 $TASK_DIR/04-acceptance.md，无法执行验收" >&2
+  exit 1
+fi
+
+mkdir -p "$TASK_DIR/evidence"
+
+PROJECT_RUNNER="$REPO_ROOT/scripts/e2e-project.sh"
+if [ -x "$PROJECT_RUNNER" ]; then
+  "$PROJECT_RUNNER" "$TASK_DIR"
+elif [ ! -f "$TASK_DIR/evidence/e2e-results.json" ] && [ ! -f "$TASK_DIR/evidence/manual-signoff.json" ]; then
+  cat >&2 <<EOF
+尚未接入项目 E2E 执行器（scripts/e2e-project.sh），且 $TASK_DIR/evidence/ 下无执行结果 JSON。
+请按 docs/e2e-testing.md 完成以下任一步骤：
+  1. 新增可执行的 scripts/e2e-project.sh，运行真实 E2E 并将结果写入 evidence/e2e-results.json 与日志文件；
+  2. 或先由真实测试运行器生成 evidence/e2e-results.json（及各 AC-xx 对应非空日志），再重新执行 ./scripts/e2e.sh "$TASK_DIR"。
+EOF
+  exit 1
+fi
+
+python3 "$REPO_ROOT/scripts/generate-e2e-report.py" "$TASK_DIR"
