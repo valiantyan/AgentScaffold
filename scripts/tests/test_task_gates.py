@@ -651,7 +651,11 @@ exit "$RC"
             )
             self.assertNotEqual(crash_proc.returncode, 0)
             self.assertFalse((task_dir / "evidence" / "e2e-results.json").exists())
-            self.assertIn("Overall: **FAIL**", (task_dir / "05-e2e-report.md").read_text(encoding="utf-8"))
+            crash_report = (task_dir / "05-e2e-report.md").read_text(encoding="utf-8")
+            self.assertIn("Overall: **FAIL**", crash_report)
+            self.assertIn("- Runner: `MISSING`", crash_report)
+            self.assertNotIn("仅人工验收", crash_report)
+            self.assertNotIn("- Runner: `manual`", crash_report)
 
             # 非可执行 check-project.sh 应快速失败（独立干净仓，避免被上面崩溃任务的 FAIL 挡在 step 4）
             fake_check_repo = Path(tmp) / "check-repo"
@@ -886,6 +890,53 @@ exit "$RC"
             self.assertNotIn(r"\| tee", report)
             verify = _run_py(VERIFY_SCRIPT, "--task", str(task_dir))
             self.assertEqual(verify.returncode, 0, verify.stderr)
+
+    def test_non_utf8_json_and_pr_merge_parent_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 非 UTF-8 字节写入 e2e-results.json 不应抛出未捕获异常，应覆写 FAIL/MISSING 报告
+            repo_root = Path(tmp) / "utf8-repo"
+            task_dir = repo_root / "docs" / "tasks" / "0001-bad-utf8"
+            _create_valid_task(task_dir)
+            (task_dir / "evidence" / "e2e-results.json").write_bytes(b"\xff\xfe\x80")
+
+            gen = _run_py(GENERATE_SCRIPT, str(task_dir))
+            self.assertNotEqual(gen.returncode, 0)
+            self.assertNotIn("Traceback", gen.stderr)
+            report = (task_dir / "05-e2e-report.md").read_text(encoding="utf-8")
+            self.assertIn("Overall: **FAIL**", report)
+            self.assertIn("- Runner: `MISSING`", report)
+
+            verify_all = _run_py(VERIFY_SCRIPT, "--all", "--repo-root", str(repo_root))
+            self.assertNotEqual(verify_all.returncode, 0)
+            self.assertNotIn("Traceback", verify_all.stderr)
+            self.assertIn("[FAIL] docs/tasks/0001-bad-utf8", verify_all.stderr)
+
+            # 模拟 PR 合并提交：main 已合入 0001-other，PR 分支仅改代码时不得借用 main 的任务目录
+            repo = Path(tmp) / "merge-repo"
+            repo.mkdir()
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.email", "test@example.com")
+            self._git(repo, "config", "user.name", "Tester")
+            _write(repo / "src" / "app.py", "x = 1\n")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "chore: init")
+
+            self._git(repo, "checkout", "-b", "pr-code-only")
+            _write(repo / "src" / "app.py", "x = 2\n")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "fix: change code without task dir")
+
+            self._git(repo, "checkout", "main")
+            _create_valid_task(repo / "docs" / "tasks" / "0001-other")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "feat: unrelated task on main")
+            self._git(repo, "merge", "--no-ff", "pr-code-only", "-m", "Merge pr-code-only")
+
+            res_merge = _run_py(
+                VERIFY_SCRIPT, "--pr-gate", "--base", "HEAD^1", "--head", "HEAD^2", "--repo-root", str(repo)
+            )
+            self.assertNotEqual(res_merge.returncode, 0)
+            self.assertIn("src/app.py", res_merge.stderr)
 
     @staticmethod
     def _git(cwd: Path, *args: str) -> None:

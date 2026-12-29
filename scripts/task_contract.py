@@ -237,7 +237,7 @@ def resolve_safe_evidence(task_dir: Path, raw_rel: str, label: str) -> Tuple[Opt
 def _load_json_dict(path: Path, label: str) -> Tuple[Optional[dict], Optional[str]]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         return None, f"{label}: JSON 解析失败 ({exc})"
     if not isinstance(data, dict):
         return None, f"{label}: JSON 顶层必须是对象"
@@ -335,10 +335,11 @@ def render_e2e_report(task_dir: Path) -> Tuple[Optional[str], List[str], bool]:
         task_dir / "evidence" / "manual-signoff.json", "manual", has_manual, ac_map, errors
     )
 
-    runner = "manual"
-    command = "-"
-    executed_at = "N/A (仅人工验收)"
-    if has_e2e and e2e_data is not None:
+    if not has_e2e:
+        runner, command, executed_at = "manual", "-", "N/A (仅人工验收)"
+    elif e2e_data is None:
+        runner, command, executed_at = "MISSING", "MISSING", "MISSING"
+    else:
         meta_vals = {}
         for field in ("runner", "command", "executed_at"):
             val = _str_field(e2e_data, field)

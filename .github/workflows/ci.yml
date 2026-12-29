@@ -51,10 +51,17 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
+          if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            BASE_REF="HEAD^1"
+            HEAD_REF="HEAD^2"
+          else
+            BASE_REF="$BASE_SHA"
+            HEAD_REF="HEAD"
+          fi
           python3 scripts/verify-tasks.py \
             --pr-gate \
-            --base "$BASE_SHA" \
-            --head HEAD \
+            --base "$BASE_REF" \
+            --head "$HEAD_REF" \
             --labels="$PR_LABELS"
 
   check:
