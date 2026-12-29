@@ -22,6 +22,9 @@ python3 scripts/verify-tasks.py --all --repo-root "$REPO_ROOT"
 echo "[5/5] 项目自定义检查钩子..."
 if [ -x "$REPO_ROOT/scripts/check-project.sh" ]; then
   "$REPO_ROOT/scripts/check-project.sh"
+elif [ -e "$REPO_ROOT/scripts/check-project.sh" ]; then
+  echo "错误: scripts/check-project.sh 存在但不可执行，请运行 chmod +x scripts/check-project.sh" >&2
+  exit 1
 else
   echo "未配置可执行的 scripts/check-project.sh，跳过项目级检查。"
 fi

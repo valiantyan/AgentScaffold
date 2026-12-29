@@ -25,7 +25,11 @@ mkdir -p "$TASK_DIR/evidence"
 RUNNER_RC=0
 PROJECT_RUNNER="$REPO_ROOT/scripts/e2e-project.sh"
 if [ -x "$PROJECT_RUNNER" ]; then
+  rm -f "$TASK_DIR/evidence/e2e-results.json"
   "$PROJECT_RUNNER" "$TASK_DIR" || RUNNER_RC=$?
+elif [ -e "$PROJECT_RUNNER" ]; then
+  echo "错误: scripts/e2e-project.sh 存在但不可执行，请运行 chmod +x scripts/e2e-project.sh" >&2
+  exit 1
 elif [ ! -f "$TASK_DIR/evidence/e2e-results.json" ] && [ ! -f "$TASK_DIR/evidence/manual-signoff.json" ]; then
   cat >&2 <<EOF
 尚未接入项目 E2E 执行器（scripts/e2e-project.sh），且 $TASK_DIR/evidence/ 下无执行结果 JSON。

@@ -39,14 +39,10 @@ class AcceptanceItem:
     verify: str
     manual_reason: str
 
-    def canonical_key(self) -> Tuple[str, Tuple[str, ...], str, str, str]:
-        return (
-            self.ac_id,
-            tuple(sorted(self.req_ids)),
-            self.description,
-            self.verify,
-            self.manual_reason,
-        )
+
+def _str_field(data: dict, key: str) -> str:
+    val = data.get(key)
+    return val.strip() if isinstance(val, str) else ""
 
 
 def is_placeholder(value: str) -> bool:
@@ -281,7 +277,7 @@ def _load_result_map(
         if not isinstance(entry, dict):
             errors.append(f"{filename} 第 {idx} 项必须是对象")
             continue
-        ac_id = str(entry.get("ac_id", "")).strip()
+        ac_id = _str_field(entry, "ac_id")
         if ac_id not in ac_map:
             errors.append(f"{filename} 包含未在 04-acceptance.md 登记的 AC-ID: '{ac_id}'")
             continue
@@ -296,7 +292,7 @@ def _load_result_map(
 
 
 def _md_escape(text: str) -> str:
-    return text.replace("|", "\\|").replace("\n", " ").strip()
+    return re.sub(r"[\r\n]+", " ", text).replace("|", "\\|").strip()
 
 
 def _record_evidence(
@@ -341,7 +337,7 @@ def render_e2e_report(task_dir: Path) -> Tuple[Optional[str], List[str], bool]:
     if has_e2e and e2e_data is not None:
         meta_vals = {}
         for field in ("runner", "command", "executed_at"):
-            val = str(e2e_data.get(field, "")).strip()
+            val = _str_field(e2e_data, field)
             if not val:
                 errors.append(f"evidence/e2e-results.json 缺少非空字段 {field}")
                 val = "MISSING"
@@ -364,7 +360,7 @@ def render_e2e_report(task_dir: Path) -> Tuple[Optional[str], List[str], bool]:
             )
             continue
 
-        status = str(entry.get("status", "")).strip().upper()
+        status = _str_field(entry, "status").upper()
         if status not in VALID_STATUSES:
             errors.append(f"{item.ac_id}: 非法状态 '{entry.get('status')}'（仅允许 PASS/FAIL）")
             status = "INVALID"
@@ -373,17 +369,17 @@ def render_e2e_report(task_dir: Path) -> Tuple[Optional[str], List[str], bool]:
             counts[status] += 1
 
         if item.verify == "e2e":
-            ev_rel = str(entry.get("log", "")).strip()
-            detail = str(entry.get("summary", "-")).strip() or "-"
+            ev_rel = _str_field(entry, "log")
+            detail = _str_field(entry, "summary") or "-"
         else:
-            verified_by = str(entry.get("verified_by", "")).strip()
-            verified_at = str(entry.get("verified_at", "")).strip()
+            verified_by = _str_field(entry, "verified_by")
+            verified_at = _str_field(entry, "verified_at")
             if is_placeholder(verified_by):
                 errors.append(f"{item.ac_id}: manual 签收缺少有效 verified_by")
             if not is_valid_iso_date(verified_at):
                 errors.append(f"{item.ac_id}: manual 签收 verified_at 须为有效日期 YYYY-MM-DD，收到 '{verified_at}'")
-            ev_rel = str(entry.get("evidence", "")).strip()
-            summary_text = str(entry.get("summary", "")).strip()
+            ev_rel = _str_field(entry, "evidence")
+            summary_text = _str_field(entry, "summary")
             detail = f"签收: {verified_by} ({verified_at})"
             if summary_text:
                 detail = f"{detail}; {summary_text}"

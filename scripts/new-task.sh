@@ -10,12 +10,12 @@ fi
 TASK_NUM="$1"
 TASK_SLUG="$2"
 
-if ! printf '%s\n' "$TASK_NUM" | grep -Eq '^[0-9]{1,6}$'; then
+if [[ ! "$TASK_NUM" =~ ^[0-9]{1,6}$ ]]; then
   echo "错误: <id> 必须为 1-6 位数字，收到: $TASK_NUM" >&2
   exit 1
 fi
 
-if ! printf '%s\n' "$TASK_SLUG" | grep -Eq '^[a-z0-9][a-z0-9-]*$'; then
+if [[ ! "$TASK_SLUG" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
   echo "错误: <slug> 必须仅包含小写字母、数字与连字符（且不以连字符开头），收到: $TASK_SLUG" >&2
   exit 1
 fi

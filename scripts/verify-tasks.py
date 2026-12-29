@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Dict, List, Set
@@ -49,15 +50,19 @@ REQUIRED_FILES = (
 )
 
 
+def _normalize_repo_path(rel_path: str) -> str:
+    return re.sub(r"^(?:\./)+", "", rel_path.replace("\\", "/")).lstrip("/")
+
+
 def is_exempt_path(rel_path: str) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = _normalize_repo_path(rel_path)
     if norm in EXEMPT_EXACT_PATHS:
         return True
     return any(norm.startswith(prefix) for prefix in EXEMPT_PREFIXES)
 
 
 def extract_task_dir_name(rel_path: str) -> str | None:
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = _normalize_repo_path(rel_path)
     parts = norm.split("/")
     if len(parts) >= 3 and parts[0] == "docs" and parts[1] == "tasks":
         candidate = parts[2]
@@ -220,8 +225,8 @@ def verify_task(task_dir: Path) -> List[str]:
     errors.extend(acc_errors)
 
     if req_ac_items and acc_items:
-        req_map = {item.ac_id: item.canonical_key() for item in req_ac_items}
-        acc_map = {item.ac_id: item.canonical_key() for item in acc_items}
+        req_map = {item.ac_id: item for item in req_ac_items}
+        acc_map = {item.ac_id: item for item in acc_items}
         if req_map != acc_map:
             missing_in_acc = sorted(set(req_map) - set(acc_map))
             extra_in_acc = sorted(set(acc_map) - set(req_map))
@@ -252,13 +257,13 @@ def verify_task(task_dir: Path) -> List[str]:
 
 def run_git_diff(base: str, head: str, repo_root: Path) -> List[str]:
     proc = subprocess.run(
-        ["git", "diff", "--name-only", f"{base}...{head}"],
+        ["git", "diff", "--name-only", "--no-renames", "-z", f"{base}...{head}"],
         cwd=repo_root,
         check=True,
         capture_output=True,
         text=True,
     )
-    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    return [path for path in proc.stdout.split("\0") if path]
 
 
 def cmd_all(repo_root: Path) -> int:

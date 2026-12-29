@@ -17,7 +17,7 @@
 
 - [ ] `01-clarification.md` 已人工确认（`Status: Confirmed`）
 - [ ] `02-requirements.md` 已人工冻结（`Status: Approved`），且 `REQ-xx` 全覆盖
-- [ ] `03-execution-plan.md` 与 `04-acceptance.md` 已同步冻结
+- [ ] `03-execution-plan.md` 已覆盖全部 `REQ-xx`，`04-acceptance.md` 已冻结且与 `02` 一致
 - [ ] 已在本地运行 `./scripts/e2e.sh` 生成 `05-e2e-report.md` 与 `evidence/`（未手改报告）
 - [ ] 本地运行 `./scripts/check.sh` 已通过
 

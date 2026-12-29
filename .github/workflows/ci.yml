@@ -55,7 +55,7 @@ jobs:
             --pr-gate \
             --base "$BASE_SHA" \
             --head HEAD \
-            --labels "$PR_LABELS"
+            --labels="$PR_LABELS"
 
   check:
     name: Check

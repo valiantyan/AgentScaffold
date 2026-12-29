@@ -1,5 +1,4 @@
 - Task-ID: {{TASK_ID}}
-- Status: Draft
 
 # 03 执行计划
 
