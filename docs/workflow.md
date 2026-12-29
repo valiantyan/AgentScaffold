@@ -35,8 +35,9 @@
 
 ## 4. 自动化版本更新与发版（Release Please）
 
-- 每次合入 `main` 后，`.github/workflows/release-please.yml` 自动运行 `googleapis/release-please-action@v4`。
-- 若存在发版类提交（如 `feat`/`fix`/`BREAKING CHANGE`），自动创建/更新 Release PR，维护版本号与 `CHANGELOG.md`；**合并该 Release PR 后**自动创建 Git Tag 与 GitHub Release。若无发版类提交则静默无动作。
+- 每次合入 `main` 后，`.github/workflows/release-please.yml` 自动运行 `googleapis/release-please-action@v5`。
+- 若存在发版类提交（如 `feat`/`fix`/`BREAKING CHANGE`），自动创建/更新 Release PR，维护版本号并在首次发版时自动生成/更新 `CHANGELOG.md`；**合并该 Release PR 后**自动创建 Git Tag 与 GitHub Release。若无发版类提交则静默无动作。
 - **一次性仓库设置**：新项目建仓后需在 `Settings → Actions → General → Workflow permissions` 开启 **Read and write permissions** 与 **Allow GitHub Actions to create and approve pull requests**。
+- **开启分支保护（Branch Protection）时的注意**：默认使用 `GITHUB_TOKEN` 创建的 Release PR 受 GitHub 防递归限制，不会自动触发 `CI` 工作流（会出现 `action_required` / 无检查结果）。若 `main` 开启了强制状态检查才能合并，可任选其一：① 为 `release-please.yml` 配置带 `contents: write` + `pull-requests: write` 权限的 Fine-grained PAT 或 GitHub App Token（传入 `token:`）；② 合并前由维护者关闭并重开该 Release PR（或在 Actions 页面手动批准运行）以触发 CI。
 - **切换语言栈**：默认配置为语言无关 `simple` 模式（维护 `version.txt`）。如需同步语言清单，修改 `release-please-config.json` 中的 `release-type`（如 `rust`、`node`、`python`、`go`）并移除无用的 `version.txt`。
 - **禁用自动发版**：直接删除 `.github/workflows/release-please.yml`、`release-please-config.json`、`.release-please-manifest.json` 与 `version.txt` 即可。

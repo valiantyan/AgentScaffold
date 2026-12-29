@@ -51,8 +51,7 @@
 ├── GLOSSARY.md                      # 领域词汇表（不含实现细节）
 ├── CODING_STANDARDS.md              # 判断类编码规范与规则升级阶梯
 ├── version.txt                      # 默认版本号文件（simple 模式）
-├── CHANGELOG.md                     # 由 Release Please 自动维护
-├── release-please-config.json       # Release Please 配置
+├── release-please-config.json       # Release Please 配置（首次发版自动生成 CHANGELOG.md）
 ├── .release-please-manifest.json    # Release Please 当前版本清单
 ├── .out-of-scope/                   # 概念级非目标知识库
 ├── .github/
