@@ -688,6 +688,205 @@ exit "$RC"
             self.assertNotEqual(proc.returncode, 0)
             self.assertFalse((fake_repo / "escape").exists())
 
+    def test_rejects_symlink_task_dir_and_symlink_evidence_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.email", "test@example.com")
+            self._git(repo, "config", "user.name", "Tester")
+
+            old_task = repo / "docs" / "tasks" / "0001-old"
+            _create_valid_task(old_task)
+            _write(repo / "src" / "app.py", "x = 1\n")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "feat: add old task")
+
+            # 符号链接任务目录必须被 --task / --all / --pr-gate 全部拦截
+            self._git(repo, "checkout", "-b", "symlink-bypass")
+            link_task = repo / "docs" / "tasks" / "0002-new"
+            link_task.symlink_to("0001-old")
+            _write(repo / "src" / "app.py", "x = 2\n")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "feat: symlink bypass")
+
+            res_single = _run_py(VERIFY_SCRIPT, "--task", str(link_task))
+            self.assertNotEqual(res_single.returncode, 0)
+            self.assertIn("符号链接", res_single.stderr)
+
+            res_all = _run_py(VERIFY_SCRIPT, "--all", "--repo-root", str(repo))
+            self.assertNotEqual(res_all.returncode, 0)
+            self.assertIn("符号链接", res_all.stderr)
+
+            res_pr = _run_py(
+                VERIFY_SCRIPT, "--pr-gate", "--base", "main", "--head", "HEAD", "--repo-root", str(repo)
+            )
+            self.assertNotEqual(res_pr.returncode, 0)
+            self.assertIn("符号链接", res_pr.stderr)
+
+            # 符号链接 evidence/ -> . 不得绕过边界检查引用 04-acceptance.md
+            ev_task = Path(tmp) / "0003-ev-symlink"
+            _create_valid_task(ev_task)
+            shutil.rmtree(ev_task / "evidence")
+            (ev_task / "evidence").symlink_to(".")
+            _write(
+                ev_task / "e2e-results.json",
+                json.dumps(
+                    {
+                        "runner": "shell",
+                        "command": "echo fake",
+                        "executed_at": "2026-12-29T12:00:00Z",
+                        "results": [
+                            {"ac_id": "AC-01", "status": "PASS", "log": "evidence/04-acceptance.md"}
+                        ],
+                    }
+                ),
+            )
+            res_ev = _run_py(GENERATE_SCRIPT, str(ev_task))
+            self.assertNotEqual(res_ev.returncode, 0)
+            self.assertIn("evidence/ 目录内", res_ev.stderr)
+
+    def test_pure_manual_task_skips_project_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp) / "repo"
+            (fake_repo / "scripts").mkdir(parents=True)
+            for name in ("e2e.sh", "generate-e2e-report.py", "verify-tasks.py", "task_contract.py"):
+                shutil.copy2(SCRIPTS_DIR / name, fake_repo / "scripts" / name)
+            task_dir = fake_repo / "docs" / "tasks" / "0001-manual-only"
+            _write(
+                task_dir / "01-clarification.md",
+                f"- Task-ID: {task_dir.name}\n- Status: Confirmed\n- Confirmed-By: @alice\n- Confirmed-At: 2026-12-29\n",
+            )
+            req_ac = "| AC-01 | REQ-01 | 人工核验大屏渲染 | manual | 仅真机可验证 |"
+            _write(
+                task_dir / "02-requirements.md",
+                "\n".join(
+                    [
+                        f"- Task-ID: {task_dir.name}",
+                        "- Status: Approved",
+                        "- Approved-By: @alice",
+                        "- Approved-At: 2026-12-29",
+                        "",
+                        "## 需求清单",
+                        "| REQ-ID | 需求描述 | 优先级 |",
+                        "| --- | --- | --- |",
+                        "| REQ-01 | 视觉对齐 | P1 |",
+                        "",
+                        "## 验收标准",
+                        "| AC-ID | 关联 REQ | 验收标准描述 | 验证方式 | 人工豁免理由 |",
+                        "| --- | --- | --- | --- | --- |",
+                        req_ac,
+                    ]
+                ),
+            )
+            _write(
+                task_dir / "03-execution-plan.md",
+                "\n".join(
+                    [
+                        f"- Task-ID: {task_dir.name}",
+                        "",
+                        "## 执行步骤",
+                        "| TASK-ID | 关联 REQ | 执行内容 | 涉及文件 |",
+                        "| --- | --- | --- | --- |",
+                        "| TASK-01 | REQ-01 | 调整样式 | src/ui.css |",
+                    ]
+                ),
+            )
+            _write(
+                task_dir / "04-acceptance.md",
+                "\n".join(
+                    [
+                        f"- Task-ID: {task_dir.name}",
+                        "- Status: Frozen",
+                        "",
+                        "## 验收清单",
+                        "| AC-ID | 关联 REQ | 验收标准描述 | 验证方式 | 人工豁免理由 |",
+                        "| --- | --- | --- | --- | --- |",
+                        req_ac,
+                    ]
+                ),
+            )
+            _write(task_dir / "evidence" / "AC-01-manual.md", "已真机核验通过\n")
+            _write(
+                task_dir / "evidence" / "manual-signoff.json",
+                json.dumps(
+                    {
+                        "results": [
+                            {
+                                "ac_id": "AC-01",
+                                "status": "PASS",
+                                "verified_by": "@bob",
+                                "verified_at": "2026-12-29",
+                                "evidence": "evidence/AC-01-manual.md",
+                            }
+                        ]
+                    }
+                ),
+            )
+            runner = fake_repo / "scripts" / "e2e-project.sh"
+            _write(runner, "#!/usr/bin/env bash\necho '{}' > \"$1/evidence/e2e-results.json\"\nexit 1\n")
+            runner.chmod(0o755)
+
+            proc = subprocess.run(
+                ["bash", str(fake_repo / "scripts" / "e2e.sh"), str(task_dir)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse((task_dir / "evidence" / "e2e-results.json").exists())
+            verify = _run_py(VERIFY_SCRIPT, "--task", str(task_dir))
+            self.assertEqual(verify.returncode, 0, verify.stderr)
+
+    def test_requirements_req_to_ac_coverage_and_deduped_04_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task_dir = Path(tmp) / "0001-req-ac"
+            _create_valid_task(task_dir)
+            p2 = task_dir / "02-requirements.md"
+            p2_text = p2.read_text(encoding="utf-8")
+            p2_text = p2_text.replace(
+                "| REQ-01 | 用户名密码登录 | P0 |",
+                "| REQ-01 | 用户名密码登录 | P0 |\n| REQ-02 | 登出清理会话 | P1 |",
+            ).replace(
+                "| AC-01 | REQ-01 | 正确凭证登录成功 | e2e | - |",
+                "| AC-01 | REQ-01 | 正确凭证登录成功 | e2e | - |\n| AC-02 | REQ-99 | 悬空引用测试 | e2e | - |",
+            )
+            p2.write_text(p2_text, encoding="utf-8")
+
+            res = _run_py(VERIFY_SCRIPT, "--task", str(task_dir))
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("未被任何 AC 覆盖: REQ-02", res.stderr)
+            self.assertIn("引用了不存在的 REQ: REQ-99", res.stderr)
+
+            # 04-acceptance.md 解析错误不得重复输出两遍
+            bad_04 = Path(tmp) / "0002-dedup-04"
+            _create_valid_task(bad_04, include_manual=True)
+            p4 = bad_04 / "04-acceptance.md"
+            p4.write_text(
+                p4.read_text(encoding="utf-8").replace("需真机人工核验字体渲染", "-"),
+                encoding="utf-8",
+            )
+            res_dedup = _run_py(VERIFY_SCRIPT, "--task", str(bad_04))
+            self.assertNotEqual(res_dedup.returncode, 0)
+            err_line = "04-acceptance.md AC-02: manual 条目必须填写非占位的人工豁免理由"
+            self.assertEqual(res_dedup.stderr.count(err_line), 1, res_dedup.stderr)
+
+    def test_command_with_pipe_not_escaped_in_summary_inline_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task_dir = Path(tmp) / "0001-pipe-cmd"
+            _create_valid_task(task_dir)
+            e2e_json = task_dir / "evidence" / "e2e-results.json"
+            data = json.loads(e2e_json.read_text(encoding="utf-8"))
+            data["command"] = "pytest tests/e2e | tee evidence/AC-01.log"
+            e2e_json.write_text(json.dumps(data), encoding="utf-8")
+
+            gen = _run_py(GENERATE_SCRIPT, str(task_dir))
+            self.assertEqual(gen.returncode, 0, gen.stderr)
+            report = (task_dir / "05-e2e-report.md").read_text(encoding="utf-8")
+            self.assertIn("- Command: `pytest tests/e2e | tee evidence/AC-01.log`", report)
+            self.assertNotIn(r"\| tee", report)
+            verify = _run_py(VERIFY_SCRIPT, "--task", str(task_dir))
+            self.assertEqual(verify.returncode, 0, verify.stderr)
+
     @staticmethod
     def _git(cwd: Path, *args: str) -> None:
         proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)

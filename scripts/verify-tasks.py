@@ -109,6 +109,8 @@ def _verify_task_list(task_dirs: List[Path], repo_root: Path) -> int:
 
 def verify_task(task_dir: Path) -> List[str]:
     errors: List[str] = []
+    if task_dir.is_symlink():
+        return [f"任务目录不能为符号链接: {task_dir}"]
     if not task_dir.is_dir():
         return [f"任务目录不存在: {task_dir}"]
 
@@ -241,16 +243,17 @@ def verify_task(task_dir: Path) -> List[str]:
                 )
 
     # 5. 05-e2e-report.md 确定性逐字节核对与全 PASS 校验
-    expected_report, report_errors, all_pass = task_contract.render_e2e_report(task_dir)
-    errors.extend(report_errors)
-    if expected_report is not None:
-        actual_report = (task_dir / "05-e2e-report.md").read_text(encoding="utf-8")
-        if actual_report != expected_report:
-            errors.append(
-                "05-e2e-report.md 与 scripts/generate-e2e-report.py 生成结果不一致（疑似手改或证据/验收表已更新）"
-            )
-        if not report_errors and not all_pass:
-            errors.append("存在未通过（FAIL）的验收项，不能合入")
+    if not acc_errors:
+        expected_report, report_errors, all_pass = task_contract.render_e2e_report(task_dir)
+        errors.extend(report_errors)
+        if expected_report is not None:
+            actual_report = (task_dir / "05-e2e-report.md").read_text(encoding="utf-8")
+            if actual_report != expected_report:
+                errors.append(
+                    "05-e2e-report.md 与 scripts/generate-e2e-report.py 生成结果不一致（疑似手改或证据/验收表已更新）"
+                )
+            if not report_errors and not all_pass:
+                errors.append("存在未通过（FAIL）的验收项，不能合入")
 
     return errors
 

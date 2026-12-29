@@ -218,7 +218,7 @@ def resolve_safe_evidence(task_dir: Path, raw_rel: str, label: str) -> Tuple[Opt
     if ".." in rel_path.parts:
         return None, f"{label}: 禁止使用上级目录跳转路径 '{rel_text}'"
 
-    evidence_root = (task_dir / "evidence").resolve()
+    evidence_root = task_dir.resolve() / "evidence"
     candidate = (task_dir / rel_path).resolve()
     try:
         rel_inside = candidate.relative_to(evidence_root)
@@ -291,8 +291,12 @@ def _load_result_map(
     return data, results
 
 
+def _collapse_ws(text: str) -> str:
+    return re.sub(r"[\r\n]+", " ", text).strip()
+
+
 def _md_escape(text: str) -> str:
-    return re.sub(r"[\r\n]+", " ", text).replace("|", "\\|").strip()
+    return _collapse_ws(text).replace("|", "\\|")
 
 
 def _record_evidence(
@@ -403,9 +407,9 @@ def render_e2e_report(task_dir: Path) -> Tuple[Optional[str], List[str], bool]:
         "",
         f"- Overall: **{overall}**",
         f"- Total: {total} | Passed: {counts['PASS']} | Failed: {counts['FAIL']} | Missing: {counts['MISSING']}",
-        f"- Runner: `{_md_escape(runner)}`",
-        f"- Command: `{_md_escape(command)}`",
-        f"- Executed-At: `{_md_escape(executed_at)}`",
+        f"- Runner: `{_collapse_ws(runner)}`",
+        f"- Command: `{_collapse_ws(command)}`",
+        f"- Executed-At: `{_collapse_ws(executed_at)}`",
         f"- Acceptance-SHA256: `{sha256_file(acceptance_path)}`",
         "",
         "## 验收项与 E2E 结果对照表",
