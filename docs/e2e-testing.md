@@ -9,8 +9,10 @@
 ```
 
 工作流程：
-1. 若仓库根目录存在可执行的 `scripts/e2e-project.sh`，`./scripts/e2e.sh` 会自动调用 `./scripts/e2e-project.sh <task-dir>` 执行真实 E2E 测试。
+1. 若仓库根目录存在可执行的 `scripts/e2e-project.sh`，`./scripts/e2e.sh` 会自动调用 `./scripts/e2e-project.sh <task-dir>` 执行真实 E2E 测试（执行前会清理旧的 `evidence/e2e-results.json` 以防残留过期通过记录）。
 2. 随后自动调用 `python3 scripts/generate-e2e-report.py <task-dir>`，依据 `04-acceptance.md` 与 `evidence/` 确定性生成 `05-e2e-report.md`。
+
+> 混合 `e2e` + `manual` 任务建议：优先完成 `evidence/manual-signoff.json` 签收后再执行 `./scripts/e2e.sh`；若已在当前最终代码上跑通 E2E 且仅后补了人工签收文件，可直接运行 `python3 scripts/generate-e2e-report.py <task-dir>` 重渲染 `05-e2e-report.md`（随后运行 `./scripts/check.sh` 复核），避免重复执行耗时 E2E。
 
 ## 2. 证据文件契约
 
@@ -66,10 +68,15 @@
 1. 重跑渲染逻辑并与仓库中的 `05-e2e-report.md` 做**逐字节比对**（手改报告文字、状态或哈希均会立即失败）。
 2. 重新计算每个证据文件的 **SHA-256** 摘要并与报告比对（替换/清空日志也会失败）。
 3. 校验每条 `AC-xx` 均有合法证据且状态为 `PASS`。
+4. **0 用例空跑拦截**：对标记为 `PASS` 的 `e2e` 证据日志自动扫描常见运行器空跑特征（如 Go `no tests to run`、Rust `running 0 tests`、Pytest `collected 0 items`、Python `Ran 0 tests in`、JS/Playwright `No tests found`），命中即阻断，防止过滤器拼写错误以退出码 0 骗过门禁。
 
 ## 4. `scripts/e2e-project.sh` 接入示例
 
 按项目技术栈实现 `scripts/e2e-project.sh`（赋予 `chmod +x`），核心逻辑仅需 3 步：
 1. 针对目标 `<task-dir>` 运行真实 E2E 用例（如 `npx playwright test`、`npx e2e run`、`cargo test --test e2e`、`pytest tests/e2e` 或 `curl` 冒烟脚本），并将各 `AC-xx` 输出重定向到 `<task-dir>/evidence/<AC-ID>.log`。
-2. 汇总各 `AC-xx` 的真实退出码（0 → `PASS`，非 0 → `FAIL`）写入 `<task-dir>/evidence/e2e-results.json`。
+2. 汇总各 `AC-xx` 的真实执行结果写入 `<task-dir>/evidence/e2e-results.json`：**禁止仅凭退出码 0 判 `PASS`**，应同时核验日志中存在明确用例通过标记（防止运行器 0 用例空跑）。
 3. 以真实测试结果退出（不必自己渲染 Markdown，交由 `./scripts/e2e.sh` 调用 `generate-e2e-report.py` 统一生成）。
+
+高并发 / 时序敏感类 E2E 的额外自检建议（Shift Left）：
+- **多轮防抖动与竞态检测**：并发/网络类 E2E 应在 `e2e-project.sh` 中重复执行多轮（如 Go `-count=5`）并同时对被测进程与测试客户端开启竞态检测（如 `-race`），避免单次侥幸通过掩盖偶发超时、连接重置或夹具竞态。
+- **可证伪性自检**：新增关键 E2E 断言后，应至少通过一次破坏核心不变量的反证测试确认用例确实会失败，避免“永远返回绿灯”的空壳测试。

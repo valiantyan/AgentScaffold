@@ -23,6 +23,35 @@ RESERVED_EVIDENCE_NAMES = {"e2e-results.json", "manual-signoff.json"}
 VALID_VERIFY_MODES = {"e2e", "manual"}
 VALID_STATUSES = {"PASS", "FAIL"}
 
+# Cross-language signatures that indicate a test runner exited 0 without executing any test.
+ZERO_TEST_LOG_RULES = (
+    (
+        "Go no tests to run",
+        re.compile(r"(?i)(?:testing:\s*warning:\s*no tests to run|\[no tests to run\])"),
+        None,
+    ),
+    (
+        "Rust running 0 tests",
+        re.compile(r"(?im)^\s*running 0 tests\s*$"),
+        re.compile(r"(?im)^\s*running [1-9]\d* tests?\s*$"),
+    ),
+    (
+        "Python unittest Ran 0 tests",
+        re.compile(r"(?im)^\s*Ran 0 tests in\b"),
+        re.compile(r"(?im)^\s*Ran [1-9]\d* tests? in\b"),
+    ),
+    (
+        "Pytest collected 0 items / no tests ran",
+        re.compile(r"(?i)\b(?:collected 0 items|no tests ran in)\b"),
+        None,
+    ),
+    (
+        "JS/Playwright No tests found",
+        re.compile(r"(?im)^\s*no tests found\b"),
+        None,
+    ),
+)
+
 COL_AC_ID = "AC-ID"
 COL_REQ_LINK = "关联 REQ"
 COL_AC_DESC = "验收标准描述"
@@ -299,18 +328,34 @@ def _md_escape(text: str) -> str:
     return _collapse_ws(text).replace("|", "\\|")
 
 
+def detect_zero_test_log(path: Path) -> Optional[str]:
+    """检测文本日志是否命中常见测试运行器的 0 用例空跑特征。"""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    for label, zero_re, positive_re in ZERO_TEST_LOG_RULES:
+        if zero_re.search(text) and (positive_re is None or not positive_re.search(text)):
+            return label
+    return None
+
+
 def _record_evidence(
     task_dir: Path,
     ac_id: str,
     raw_rel: str,
     errors: List[str],
     evidence_rows: List[str],
+    check_zero_test: bool = False,
 ) -> str:
     ev_path, path_err = resolve_safe_evidence(task_dir, raw_rel, ac_id)
     if path_err or ev_path is None:
         if path_err:
             errors.append(path_err)
         return f"`{_md_escape(raw_rel or '-')}` (无效)"
+    if check_zero_test:
+        zero_reason = detect_zero_test_log(ev_path)
+        if zero_reason is not None:
+            errors.append(
+                f"{ac_id}: 证据日志 '{Path(raw_rel).as_posix()}' 命中 0 用例空跑特征（{zero_reason}），禁止记为 PASS"
+            )
     norm_rel = Path(raw_rel).as_posix()
     evidence_rows.append(f"| {ac_id} | `{norm_rel}` | {ev_path.stat().st_size} | `{sha256_file(ev_path)}` |")
     return f"`{norm_rel}`"
@@ -389,7 +434,14 @@ def render_e2e_report(task_dir: Path) -> Tuple[Optional[str], List[str], bool]:
             if summary_text:
                 detail = f"{detail}; {summary_text}"
 
-        evidence_cell = _record_evidence(task_dir, item.ac_id, ev_rel, errors, evidence_rows)
+        evidence_cell = _record_evidence(
+            task_dir,
+            item.ac_id,
+            ev_rel,
+            errors,
+            evidence_rows,
+            check_zero_test=(item.verify == "e2e" and status == "PASS"),
+        )
         alignment_rows.append(
             f"| {item.ac_id} | {reqs} | {_md_escape(item.description)} | {item.verify} | {status} | {evidence_cell} | {_md_escape(detail)} |"
         )

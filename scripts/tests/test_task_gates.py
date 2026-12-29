@@ -938,6 +938,41 @@ exit "$RC"
             self.assertNotEqual(res_merge.returncode, 0)
             self.assertIn("src/app.py", res_merge.stderr)
 
+    def test_rejects_zero_test_false_positive_logs(self) -> None:
+        zero_logs = [
+            ("go", "testing: warning: no tests to run\nPASS\nok\tdemo/e2e\t0.1s [no tests to run]\n"),
+            ("rust", "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored\n"),
+            ("pytest", "collected 0 items\n\nno tests ran in 0.01s\n"),
+            ("unittest", "----------------------------------------------------------------------\nRan 0 tests in 0.000s\n\nOK\n"),
+            ("js", "No tests found\n"),
+        ]
+        for name, log_body in zero_logs:
+            with self.subTest(runner=name), tempfile.TemporaryDirectory() as tmp:
+                task_dir = Path(tmp) / f"0001-zero-{name}"
+                _create_valid_task(task_dir)
+                (task_dir / "evidence" / "AC-01.log").write_text(log_body, encoding="utf-8")
+
+                gen = _run_py(GENERATE_SCRIPT, str(task_dir))
+                self.assertNotEqual(gen.returncode, 0, f"{name} 应拦截 0 用例空跑")
+                self.assertIn("0 用例空跑特征", gen.stderr)
+
+                verify = _run_py(VERIFY_SCRIPT, "--task", str(task_dir))
+                self.assertNotEqual(verify.returncode, 0, f"{name} verify 应拦截 0 用例空跑")
+                self.assertIn("0 用例空跑特征", verify.stderr)
+
+        # Rust 多 target 输出中若既有 0 tests 又有真实执行的 >=1 tests，不应误报
+        with tempfile.TemporaryDirectory() as tmp:
+            task_dir = Path(tmp) / "0002-rust-multi-target"
+            _create_valid_task(task_dir)
+            (task_dir / "evidence" / "AC-01.log").write_text(
+                "running 0 tests\ntest result: ok. 0 passed\nrunning 1 test\ntest e2e_ok ... ok\n",
+                encoding="utf-8",
+            )
+            gen = _run_py(GENERATE_SCRIPT, str(task_dir))
+            self.assertEqual(gen.returncode, 0, gen.stderr)
+            verify = _run_py(VERIFY_SCRIPT, "--task", str(task_dir))
+            self.assertEqual(verify.returncode, 0, verify.stderr)
+
     @staticmethod
     def _git(cwd: Path, *args: str) -> None:
         proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
