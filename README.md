@@ -37,7 +37,10 @@
 使用 GitHub 的 **Use this template** 创建新仓库后，按顺序完成：
 
 1. **替换项目描述**：更新 `README.md`、`AGENTS.md` 开头定位说明，以及 `GLOSSARY.md`、`docs/architecture.md`、`docs/invariants.md` 中的占位内容。
-2. **开启 GitHub Actions 创建 PR 权限**：进入仓库 `Settings → Actions → General → Workflow permissions`，勾选 **Read and write permissions** 与 **Allow GitHub Actions to create and approve pull requests**（`release-please` 必需）。
+2. **开启 GitHub Actions 创建 PR 权限**：进入仓库 `Settings → Actions → General → Workflow permissions`，勾选 **Read and write permissions** 与 **Allow GitHub Actions to create and approve pull requests**（`release-please` 必需），或直接执行：
+   ```bash
+   gh api -X PUT repos/<owner>/<repo>/actions/permissions/workflow -F default_workflow_permissions=write -F can_approve_pull_request_reviews=true
+   ```
 3. **确认发版策略**：默认使用语言无关的 `simple` 模式维护 `version.txt` + `CHANGELOG.md`。如使用 Rust / Node / Python / Go，请按 [docs/workflow.md](docs/workflow.md) 修改 `release-please-config.json` 的 `release-type`（或删除 `release-please.yml` 禁用自动发版）。
 4. **接入项目构建与检查钩子（可选）**：新增可执行的 `scripts/check-project.sh` 接入你的 Formatter / Linter / Build / Unit Test；`./scripts/check.sh` 会自动调用它。
 5. **接入本地 E2E 执行器**：新增可执行的 `scripts/e2e-project.sh`，按 [docs/e2e-testing.md](docs/e2e-testing.md) 规范产出 `evidence/e2e-results.json` 与日志文件；`./scripts/e2e.sh` 会自动调用它并生成 `05-e2e-report.md`。
@@ -82,12 +85,16 @@
 ## 常用命令
 
 ```bash
-# 创建新任务目录
-./scripts/new-task.sh 0001 user-login
+# 创建新任务目录（支持显式四位编号或 auto 自动递增防重号）
+./scripts/new-task.sh auto user-login
 
-# 执行本地 E2E 并自动生成 05-e2e-report.md
+# 执行本地 E2E（先 10ms 前置快检 01~04 契约，再跑测试并生成 05-e2e-report.md）
 ./scripts/e2e.sh docs/tasks/0001-user-login
 
 # 运行全量质量门禁（语法检查 + 脚本单测 + 任务一致性 + 可选 check-project.sh）
 ./scripts/check.sh
+
+# 下游接入仓库与上游 AgentScaffold 核对 / 一键同步 12 个核心锁定文件
+python3 scripts/verify-tasks.py --check-scaffold ../AgentScaffold
+python3 scripts/verify-tasks.py --sync-scaffold ../AgentScaffold
 ```

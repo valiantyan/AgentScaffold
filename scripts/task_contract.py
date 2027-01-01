@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""四阶段任务文档解析、验收契约校验与确定性 E2E 报告渲染共享模块。"""
+"""四阶段任务文档解析、验收契约校验、敏感信息/体积守卫与确定性 E2E 报告渲染共享模块。"""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ from dataclasses import dataclass
 import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 TASK_DIR_RE = re.compile(r"^[0-9]{1,6}-[a-z0-9][a-z0-9-]*$")
 REQ_ID_RE = re.compile(r"^REQ-\d{2,}$")
@@ -17,11 +18,34 @@ TASK_ID_RE = re.compile(r"^TASK-\d{2,}$")
 AC_ID_RE = re.compile(r"^AC-\d{2,}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 META_LINE_RE = re.compile(r"^-\s*([A-Za-z][A-Za-z0-9-]*):\s*(.*)$")
+CONVENTIONAL_TITLE_RE = re.compile(
+    r"^(feat|fix|perf|refactor|docs|style|test|build|ci|chore|revert)"
+    r"(\([a-zA-Z0-9._/-]+(?:,[a-zA-Z0-9._/-]+)*\))?!?: \S.*$"
+)
+ANGLE_PLACEHOLDER_RE = re.compile(r"^<[^<>\r\n]{2,}>$")
 
 PLACEHOLDER_VALUES = {"", "-", "n/a", "na", "tbd", "todo", "无", "待定"}
+TEMPLATE_SNIPPETS = (
+    "{{TASK_ID}}",
+    "<清晰、无歧义",
+    "<明确可测",
+    "<具体实现步骤",
+    "<path/to/file>",
+)
+PENDING_QUESTIONS_TEMPLATE_MARKER = "确认前必须清空本节"
+
 RESERVED_EVIDENCE_NAMES = {"e2e-results.json", "manual-signoff.json"}
 VALID_VERIFY_MODES = {"e2e", "manual"}
 VALID_STATUSES = {"PASS", "FAIL"}
+PREFLIGHT_REQUIRED_FILES = (
+    "01-clarification.md",
+    "02-requirements.md",
+    "03-execution-plan.md",
+    "04-acceptance.md",
+)
+
+DEFAULT_MAX_EVIDENCE_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
+DEFAULT_MAX_EVIDENCE_TOTAL_BYTES = 5 * 1024 * 1024  # 5 MiB
 
 # Cross-language signatures that indicate a test runner exited 0 without executing any test.
 ZERO_TEST_LOG_RULES = (
@@ -50,6 +74,35 @@ ZERO_TEST_LOG_RULES = (
         re.compile(r"(?im)^\s*no tests found\b"),
         None,
     ),
+    (
+        "Vitest/Jest 0 passed",
+        re.compile(r"(?im)^\s*(?:Test Files|Tests)\s+0 passed\b"),
+        re.compile(r"(?im)^\s*Tests\s+[1-9]\d*\s+passed\b"),
+    ),
+    (
+        "Runner executed=0",
+        re.compile(r"(?im)\bexecuted=0\b"),
+        re.compile(r"(?im)\bexecuted=[1-9]\d*\b"),
+    ),
+    (
+        "JS/Mocha/TAP 0 tests passed",
+        re.compile(r"(?im)\b0 (?:tests? passed|passing)\b"),
+        re.compile(r"(?im)\b[1-9]\d* (?:tests? passed|passing)\b"),
+    ),
+    (
+        "JUnit/Maven/Gradle Tests run: 0",
+        re.compile(r"(?im)\bTests run:\s*0\b"),
+        re.compile(r"(?im)\bTests run:\s*[1-9]\d*\b"),
+    ),
+)
+
+# High-confidence credential signatures (never echo matched secret text in error output).
+BUILTIN_SECRET_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("Private Key Block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----")),
+    ("GitHub Token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b")),
+    ("GitHub Fine-Grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{50,}\b")),
+    ("AWS Access Key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("API Secret Key", re.compile(r"\bsk-(?:proj-|ant-api03-)[A-Za-z0-9_-]{32,}\b")),
 )
 
 COL_AC_ID = "AC-ID"
@@ -78,6 +131,29 @@ def is_placeholder(value: str) -> bool:
     return value.strip().lower() in PLACEHOLDER_VALUES
 
 
+def has_template_placeholder(value: str) -> bool:
+    stripped = value.strip()
+    if any(snippet in stripped for snippet in TEMPLATE_SNIPPETS):
+        return True
+    return bool(ANGLE_PLACEHOLDER_RE.match(stripped))
+
+
+def extract_task_number(task_dir_name: str) -> Optional[int]:
+    if not TASK_DIR_RE.match(task_dir_name):
+        return None
+    return int(task_dir_name.split("-", 1)[0])
+
+
+def validate_pr_title(title: str) -> Optional[str]:
+    cleaned = title.strip()
+    if CONVENTIONAL_TITLE_RE.match(cleaned):
+        return None
+    return (
+        f"PR 标题不符合 Conventional Commits 规范: {cleaned!r} "
+        "（示例: feat: 支持用户登录 / fix(adb,app): 修复排版与命令 / docs: 更新 README）"
+    )
+
+
 def is_valid_iso_date(value: str) -> bool:
     text = value.strip()
     if not DATE_RE.match(text):
@@ -87,6 +163,72 @@ def is_valid_iso_date(value: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def infer_repo_root(task_dir: Path, explicit_root: Optional[Path] = None) -> Optional[Path]:
+    if explicit_root is not None:
+        return explicit_root.resolve()
+    resolved = task_dir.resolve()
+    if len(resolved.parents) >= 3 and resolved.parent.name == "tasks" and resolved.parent.parent.name == "docs":
+        return resolved.parents[2]
+    return None
+
+
+def _resolve_budget_bytes(env_name: str, default_val: int) -> int:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default_val
+    try:
+        parsed = int(raw)
+        return parsed if parsed > 0 else default_val
+    except ValueError:
+        return default_val
+
+
+def load_deny_rules(repo_root: Optional[Path]) -> Tuple[List[Tuple[str, re.Pattern[str]]], List[str]]:
+    rules: List[Tuple[str, re.Pattern[str]]] = list(BUILTIN_SECRET_RULES)
+    errors: List[str] = []
+    if repo_root is None:
+        return rules, errors
+
+    candidates = (
+        (".agentscaffold-deny", repo_root / ".agentscaffold-deny"),
+        (".git/info/agentscaffold-deny", repo_root / ".git" / "info" / "agentscaffold-deny"),
+    )
+    for display_name, path in candidates:
+        if not path.is_file():
+            continue
+        for lineno, raw_line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if "::" in stripped:
+                label_part, pattern_part = stripped.split("::", 1)
+                label = label_part.strip() or f"{display_name}:L{lineno}"
+                pattern_str = pattern_part.strip()
+            else:
+                label = f"{display_name}:L{lineno}"
+                pattern_str = stripped
+            if not pattern_str:
+                errors.append(f"{display_name} 第 {lineno} 行缺少正则表达式")
+                continue
+            try:
+                rules.append((label, re.compile(pattern_str)))
+            except re.error as exc:
+                errors.append(f"{display_name} 第 {lineno} 行禁用词正则无效 ({exc})")
+    return rules, errors
+
+
+def scan_sensitive_text(text: str, rules: Sequence[Tuple[str, re.Pattern[str]]]) -> Optional[str]:
+    for label, rx in rules:
+        if rx.search(text):
+            return label
+    return None
+
+
+def scan_sensitive_file(path: Path, rules: Sequence[Tuple[str, re.Pattern[str]]]) -> Optional[str]:
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    return scan_sensitive_text(text, rules)
 
 
 def parse_metadata(text: str) -> Dict[str, str]:
@@ -202,6 +344,9 @@ def load_acceptance_items(path: Path, heading: str) -> Tuple[List[AcceptanceItem
         if not description:
             errors.append(f"{path.name} {ac_id}: 验收标准描述不能为空")
             continue
+        if has_template_placeholder(description):
+            errors.append(f"{path.name} {ac_id}: 验收标准描述不能保留模板占位符 '{description}'")
+            continue
 
         verify = row[COL_VERIFY].strip().lower()
         if verify not in VALID_VERIFY_MODES:
@@ -210,7 +355,7 @@ def load_acceptance_items(path: Path, heading: str) -> Tuple[List[AcceptanceItem
 
         manual_reason = row[COL_MANUAL_REASON].strip()
         if verify == "manual":
-            if is_placeholder(manual_reason):
+            if is_placeholder(manual_reason) or has_template_placeholder(manual_reason):
                 errors.append(f"{path.name} {ac_id}: manual 条目必须填写非占位的人工豁免理由")
                 continue
         elif not manual_reason:
@@ -227,6 +372,194 @@ def load_acceptance_items(path: Path, heading: str) -> Tuple[List[AcceptanceItem
         )
 
     return items, errors
+
+
+def _check_approval_meta(
+    filename: str,
+    meta: Dict[str, str],
+    expected_status: str,
+    by_key: str,
+    at_key: str,
+    errors: List[str],
+) -> None:
+    if meta.get("Status") != expected_status:
+        errors.append(f"{filename} 状态必须为 {expected_status}，当前: '{meta.get('Status', '')}'")
+    if is_placeholder(meta.get(by_key, "")):
+        errors.append(f"{filename} 缺少有效的 {by_key}")
+    if not is_valid_iso_date(meta.get(at_key, "")):
+        errors.append(f"{filename} {at_key} 须为有效日期 YYYY-MM-DD，当前: '{meta.get(at_key, '')}'")
+
+
+def _check_task_id_meta(filename: str, meta: Dict[str, str], task_name: str, errors: List[str]) -> None:
+    if meta.get("Task-ID") != task_name:
+        errors.append(f"{filename} Task-ID 必须与目录名 '{task_name}' 一致，当前: '{meta.get('Task-ID', '')}'")
+
+
+def validate_task_docs(
+    task_dir: Path,
+    require_report: bool = False,
+    repo_root: Optional[Path] = None,
+) -> Tuple[List[str], List[AcceptanceItem], bool]:
+    """校验 01~04 任务契约文档（状态、覆盖链、占位符与敏感词），返回 (errors, acc_items, has_acc_parse_errors)。"""
+    errors: List[str] = []
+    if task_dir.is_symlink():
+        return [f"任务目录不能为符号链接: {task_dir}"], [], True
+    if not task_dir.is_dir():
+        return [f"任务目录不存在: {task_dir}"], [], True
+
+    task_name = task_dir.resolve().name
+    if not TASK_DIR_RE.match(task_name):
+        errors.append(f"任务目录名 '{task_name}' 不符合 <id>-<slug> 规范")
+
+    req_files = (*PREFLIGHT_REQUIRED_FILES, "05-e2e-report.md") if require_report else PREFLIGHT_REQUIRED_FILES
+    missing = [name for name in req_files if not (task_dir / name).is_file()]
+    if missing:
+        errors.extend(f"缺少必需文件: {name}" for name in missing)
+        return errors, [], True
+
+    resolved_root = infer_repo_root(task_dir, repo_root)
+    deny_rules, deny_errs = load_deny_rules(resolved_root)
+    errors.extend(deny_errs)
+
+    for doc_name in PREFLIGHT_REQUIRED_FILES:
+        doc_text = (task_dir / doc_name).read_text(encoding="utf-8")
+        if "{{TASK_ID}}" in doc_text:
+            errors.append(f"{doc_name} 存在未替换模板占位符 '{{{{TASK_ID}}}}'")
+        hit = scan_sensitive_text(doc_text, deny_rules)
+        if hit is not None:
+            errors.append(f"{doc_name} 命中敏感信息或禁用词规则（{hit}）")
+
+    # 1. 01-clarification.md 人工确认检查
+    clar_text = (task_dir / "01-clarification.md").read_text(encoding="utf-8")
+    clar_meta = parse_metadata(clar_text)
+    _check_task_id_meta("01-clarification.md", clar_meta, task_name, errors)
+    _check_approval_meta("01-clarification.md", clar_meta, "Confirmed", "Confirmed-By", "Confirmed-At", errors)
+    if PENDING_QUESTIONS_TEMPLATE_MARKER in clar_text:
+        errors.append("01-clarification.md '## 待决问题' 仍保留未清空的模板占位文本")
+
+    # 2. 02-requirements.md 人工冻结与 REQ/AC 校验
+    req_path = task_dir / "02-requirements.md"
+    req_text = req_path.read_text(encoding="utf-8")
+    req_meta = parse_metadata(req_text)
+    _check_task_id_meta("02-requirements.md", req_meta, task_name, errors)
+    _check_approval_meta("02-requirements.md", req_meta, "Approved", "Approved-By", "Approved-At", errors)
+
+    req_headers, req_rows, req_table_err = parse_table(req_text, "需求清单")
+    req_ids: Set[str] = set()
+    if req_table_err:
+        errors.append(f"02-requirements.md: {req_table_err}")
+    elif "REQ-ID" not in req_headers or "需求描述" not in req_headers:
+        errors.append(f"02-requirements.md 需求清单表头必须包含 REQ-ID 与 需求描述，实际: {req_headers}")
+    elif not req_rows:
+        errors.append("02-requirements.md 需求清单至少需要一条 REQ 条目")
+    else:
+        for idx, row in enumerate(req_rows, start=1):
+            rid = row["REQ-ID"]
+            if not REQ_ID_RE.match(rid):
+                errors.append(f"02-requirements.md 第 {idx} 行 REQ-ID 格式无效: '{rid}'")
+                continue
+            if rid in req_ids:
+                errors.append(f"02-requirements.md 存在重复 REQ-ID: {rid}")
+                continue
+            desc = row["需求描述"]
+            if not desc:
+                errors.append(f"02-requirements.md {rid}: 需求描述不能为空")
+                continue
+            if has_template_placeholder(desc):
+                errors.append(f"02-requirements.md {rid}: 需求描述不能保留模板占位符 '{desc}'")
+                continue
+            req_ids.add(rid)
+
+    req_ac_items, req_ac_errors = load_acceptance_items(req_path, "验收标准")
+    errors.extend(req_ac_errors)
+
+    if req_ids and req_ac_items:
+        covered_by_ac: Set[str] = set()
+        for item in req_ac_items:
+            unknown = set(item.req_ids) - req_ids
+            if unknown:
+                errors.append(
+                    f"02-requirements.md {item.ac_id} 引用了不存在的 REQ: {', '.join(sorted(unknown))}"
+                )
+            covered_by_ac.update(item.req_ids)
+        uncovered = sorted(req_ids - covered_by_ac)
+        if uncovered:
+            errors.append(f"02-requirements.md 以下 REQ 未被任何 AC 覆盖: {', '.join(uncovered)}")
+
+    # 3. 03-execution-plan.md TASK->REQ 覆盖检查
+    exec_text = (task_dir / "03-execution-plan.md").read_text(encoding="utf-8")
+    _check_task_id_meta("03-execution-plan.md", parse_metadata(exec_text), task_name, errors)
+    exec_headers, exec_rows, exec_table_err = parse_table(exec_text, "执行步骤")
+    if exec_table_err:
+        errors.append(f"03-execution-plan.md: {exec_table_err}")
+    elif "TASK-ID" not in exec_headers or "关联 REQ" not in exec_headers:
+        errors.append(f"03-execution-plan.md 执行步骤表头必须包含 TASK-ID 与 关联 REQ，实际: {exec_headers}")
+    elif not exec_rows:
+        errors.append("03-execution-plan.md 执行步骤至少需要一条 TASK 条目")
+    else:
+        seen_tasks: Set[str] = set()
+        covered_by_task: Set[str] = set()
+        for idx, row in enumerate(exec_rows, start=1):
+            tid = row["TASK-ID"]
+            if not TASK_ID_RE.match(tid):
+                errors.append(f"03-execution-plan.md 第 {idx} 行 TASK-ID 格式无效: '{tid}'")
+                continue
+            if tid in seen_tasks:
+                errors.append(f"03-execution-plan.md 存在重复 TASK-ID: {tid}")
+                continue
+            seen_tasks.add(tid)
+            if "执行内容" in row and (not row["执行内容"] or has_template_placeholder(row["执行内容"])):
+                errors.append(f"03-execution-plan.md {tid}: 执行内容为空或保留了模板占位符")
+            if "涉及文件" in row and has_template_placeholder(row["涉及文件"]):
+                errors.append(f"03-execution-plan.md {tid}: 涉及文件不能保留模板占位符 '{row['涉及文件']}'")
+            linked, link_err = parse_req_ids(row["关联 REQ"])
+            if link_err:
+                errors.append(f"03-execution-plan.md {tid}: {link_err}")
+                continue
+            if req_ids:
+                unknown = set(linked) - req_ids
+                if unknown:
+                    errors.append(
+                        f"03-execution-plan.md {tid} 引用了不存在的 REQ: {', '.join(sorted(unknown))}"
+                    )
+            covered_by_task.update(linked)
+        if req_ids:
+            uncovered_tasks = sorted(req_ids - covered_by_task)
+            if uncovered_tasks:
+                errors.append(
+                    f"03-execution-plan.md 以下 REQ 未被任何 TASK 覆盖: {', '.join(uncovered_tasks)}"
+                )
+
+    # 4. 04-acceptance.md 冻结状态与 02-requirements.md 严格一致
+    acc_path = task_dir / "04-acceptance.md"
+    acc_text = acc_path.read_text(encoding="utf-8")
+    acc_meta = parse_metadata(acc_text)
+    _check_task_id_meta("04-acceptance.md", acc_meta, task_name, errors)
+    if acc_meta.get("Status") not in {"Frozen", "Approved"}:
+        errors.append(
+            f"04-acceptance.md 状态必须为 Frozen 或 Approved，当前: '{acc_meta.get('Status', '')}'"
+        )
+
+    acc_items, acc_errors = load_acceptance_items(acc_path, "验收清单")
+    errors.extend(acc_errors)
+
+    if req_ac_items and acc_items:
+        req_map = {item.ac_id: item for item in req_ac_items}
+        acc_map = {item.ac_id: item for item in acc_items}
+        if req_map != acc_map:
+            missing_in_acc = sorted(set(req_map) - set(acc_map))
+            extra_in_acc = sorted(set(acc_map) - set(req_map))
+            changed = sorted(aid for aid in (set(req_map) & set(acc_map)) if req_map[aid] != acc_map[aid])
+            if missing_in_acc:
+                errors.append(f"04-acceptance.md 缺失了 02 中的验收项: {', '.join(missing_in_acc)}")
+            if extra_in_acc:
+                errors.append(f"04-acceptance.md 多出了未在 02 冻结的验收项: {', '.join(extra_in_acc)}")
+            if changed:
+                errors.append(
+                    f"04-acceptance.md 以下验收项与 02-requirements.md 不一致（描述/关联 REQ/验证方式/豁免理由）: {', '.join(changed)}"
+                )
+
+    return errors, acc_items, bool(acc_errors)
 
 
 def sha256_file(path: Path) -> str:
@@ -343,6 +676,8 @@ def _record_evidence(
     raw_rel: str,
     errors: List[str],
     evidence_rows: List[str],
+    deny_rules: Sequence[Tuple[str, re.Pattern[str]]],
+    max_file_bytes: int,
     check_zero_test: bool = False,
 ) -> str:
     ev_path, path_err = resolve_safe_evidence(task_dir, raw_rel, ac_id)
@@ -350,18 +685,29 @@ def _record_evidence(
         if path_err:
             errors.append(path_err)
         return f"`{_md_escape(raw_rel or '-')}` (无效)"
+
+    norm_rel = Path(raw_rel).as_posix()
+    file_size = ev_path.stat().st_size
+    if file_size > max_file_bytes:
+        errors.append(
+            f"{ac_id}: 证据文件 '{norm_rel}' 大小 ({file_size} B) 超过单文件预算上限 ({max_file_bytes} B)"
+        )
+
+    secret_hit = scan_sensitive_file(ev_path, deny_rules)
+    if secret_hit is not None:
+        errors.append(f"{ac_id}: 证据文件 '{norm_rel}' 命中敏感信息或禁用词规则（{secret_hit}）")
+
     if check_zero_test:
         zero_reason = detect_zero_test_log(ev_path)
         if zero_reason is not None:
             errors.append(
-                f"{ac_id}: 证据日志 '{Path(raw_rel).as_posix()}' 命中 0 用例空跑特征（{zero_reason}），禁止记为 PASS"
+                f"{ac_id}: 证据日志 '{norm_rel}' 命中 0 用例空跑特征（{zero_reason}），禁止记为 PASS"
             )
-    norm_rel = Path(raw_rel).as_posix()
-    evidence_rows.append(f"| {ac_id} | `{norm_rel}` | {ev_path.stat().st_size} | `{sha256_file(ev_path)}` |")
+    evidence_rows.append(f"| {ac_id} | `{norm_rel}` | {file_size} | `{sha256_file(ev_path)}` |")
     return f"`{norm_rel}`"
 
 
-def render_e2e_report(task_dir: Path) -> Tuple[Optional[str], List[str], bool]:
+def render_e2e_report(task_dir: Path, repo_root: Optional[Path] = None) -> Tuple[Optional[str], List[str], bool]:
     """根据 `04-acceptance.md` 与 `evidence/` 确定性渲染 `05-e2e-report.md`。"""
     acceptance_path = task_dir / "04-acceptance.md"
     items, parse_errors = load_acceptance_items(acceptance_path, "验收清单")
@@ -369,6 +715,34 @@ def render_e2e_report(task_dir: Path) -> Tuple[Optional[str], List[str], bool]:
         return None, parse_errors, False
 
     errors: List[str] = []
+    resolved_root = infer_repo_root(task_dir, repo_root)
+    deny_rules, deny_errs = load_deny_rules(resolved_root)
+    errors.extend(deny_errs)
+
+    max_file_bytes = _resolve_budget_bytes(
+        "AGENTSCAFFOLD_MAX_EVIDENCE_FILE_BYTES", DEFAULT_MAX_EVIDENCE_FILE_BYTES
+    )
+    max_total_bytes = _resolve_budget_bytes(
+        "AGENTSCAFFOLD_MAX_EVIDENCE_TOTAL_BYTES", DEFAULT_MAX_EVIDENCE_TOTAL_BYTES
+    )
+
+    evidence_dir = task_dir / "evidence"
+    if evidence_dir.is_dir() and not evidence_dir.is_symlink():
+        total_bytes = 0
+        for child in sorted(evidence_dir.rglob("*")):
+            if child.is_file() and not child.is_symlink():
+                total_bytes += child.stat().st_size
+                if child.name in RESERVED_EVIDENCE_NAMES:
+                    json_hit = scan_sensitive_file(child, deny_rules)
+                    if json_hit is not None:
+                        errors.append(
+                            f"evidence/{child.name} 命中敏感信息或禁用词规则（{json_hit}）"
+                        )
+        if total_bytes > max_total_bytes:
+            errors.append(
+                f"evidence/ 目录总大小 ({total_bytes} B) 超过单任务预算上限 ({max_total_bytes} B)"
+            )
+
     ac_map = {item.ac_id: item for item in items}
     has_e2e = any(item.verify == "e2e" for item in items)
     has_manual = any(item.verify == "manual" for item in items)
@@ -440,6 +814,8 @@ def render_e2e_report(task_dir: Path) -> Tuple[Optional[str], List[str], bool]:
             ev_rel,
             errors,
             evidence_rows,
+            deny_rules=deny_rules,
+            max_file_bytes=max_file_bytes,
             check_zero_test=(item.verify == "e2e" and status == "PASS"),
         )
         alignment_rows.append(
