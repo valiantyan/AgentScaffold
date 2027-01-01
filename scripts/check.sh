@@ -5,10 +5,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
 echo "[1/5] Shell 语法检查..."
-for sh_file in scripts/*.sh; do
-  [ -f "$sh_file" ] || continue
-  bash -n "$sh_file"
-done
+find scripts -name '*.sh' -exec bash -n {} +
 
 echo "[2/5] Python 语法检查..."
 find scripts -name '*.py' -exec python3 -m py_compile {} +

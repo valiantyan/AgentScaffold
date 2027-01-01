@@ -9,8 +9,9 @@
 ```
 
 工作流程：
-1. 若仓库根目录存在可执行的 `scripts/e2e-project.sh`，`./scripts/e2e.sh` 会自动调用 `./scripts/e2e-project.sh <task-dir>` 执行真实 E2E 测试（执行前会清理旧的 `evidence/e2e-results.json` 以防残留过期通过记录）。
-2. 随后自动调用 `python3 scripts/generate-e2e-report.py <task-dir>`，依据 `04-acceptance.md` 与 `evidence/` 确定性生成 `05-e2e-report.md`。
+1. `./scripts/e2e.sh` 首先执行 **10ms 前置契约快检**（确认 `01` 已 `Confirmed`、`02` 已 `Approved`、`03` 全覆盖、`04` 已 `Frozen` 且与 `02` 完全一致、无残留模板占位符）；若未通过立即失败退出，避免浪费数分钟实跑 E2E 后因修改 `04` 导致 `Acceptance-SHA256` 失效。
+2. 若仓库根目录存在可执行的 `scripts/e2e-project.sh`，自动调用 `./scripts/e2e-project.sh <task-dir>` 执行真实 E2E 测试（执行前会清理旧的 `evidence/e2e-results.json` 以防残留过期通过记录）。
+3. 随后自动调用 `python3 scripts/generate-e2e-report.py <task-dir>`，依据 `04-acceptance.md` 与 `evidence/` 确定性生成 `05-e2e-report.md`。
 
 > 混合 `e2e` + `manual` 任务建议：优先完成 `evidence/manual-signoff.json` 签收后再执行 `./scripts/e2e.sh`；若已在当前最终代码上跑通 E2E 且仅后补了人工签收文件，可直接运行 `python3 scripts/generate-e2e-report.py <task-dir>` 重渲染 `05-e2e-report.md`（随后运行 `./scripts/check.sh` 复核），避免重复执行耗时 E2E。
 
@@ -68,7 +69,8 @@
 1. 重跑渲染逻辑并与仓库中的 `05-e2e-report.md` 做**逐字节比对**（手改报告文字、状态或哈希均会立即失败）。
 2. 重新计算每个证据文件的 **SHA-256** 摘要并与报告比对（替换/清空日志也会失败）。
 3. 校验每条 `AC-xx` 均有合法证据且状态为 `PASS`。
-4. **0 用例空跑拦截**：对标记为 `PASS` 的 `e2e` 证据日志自动扫描常见运行器空跑特征（如 Go `no tests to run`、Rust `running 0 tests`、Pytest `collected 0 items`、Python `Ran 0 tests in`、JS/Playwright `No tests found`），命中即阻断，防止过滤器拼写错误以退出码 0 骗过门禁。
+4. **0 用例空跑拦截**：对标记为 `PASS` 的 `e2e` 证据日志自动扫描常见运行器空跑特征（Go `no tests to run`、Rust `running 0 tests`、Pytest `collected 0 items`、Python `Ran 0 tests in`、Playwright `No tests found`、Vitest/Jest `Tests 0 passed`、通用 `executed=0` / `0 tests passed` / `0 passing`、JUnit/Maven/Gradle `Tests run: 0`），命中即阻断，防止过滤器拼写错误以退出码 0 骗过门禁。
+5. **证据体积预算与敏感信息守卫**：默认限制单证据文件 `<= 2 MiB`、单任务 `evidence/` 总大小 `<= 5 MiB`（可通过环境变量 `AGENTSCAFFOLD_MAX_EVIDENCE_FILE_BYTES` / `AGENTSCAFFOLD_MAX_EVIDENCE_TOTAL_BYTES` 调整），防止大日志或原始截屏导致 Git 仓库永久膨胀；同时自动扫描拦截私钥、GitHub PAT / AWS Key 等高危凭据，并支持通过仓库 `.agentscaffold-deny` 或本地不入仓的 `.git/info/agentscaffold-deny`（格式：`规则标签 :: 正则表达式`，报错仅输出规则标签不回显敏感原文）阻断私有包名或内部域名泄露入仓。
 
 ## 4. `scripts/e2e-project.sh` 接入示例
 

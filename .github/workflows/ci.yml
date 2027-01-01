@@ -34,17 +34,7 @@ jobs:
       - name: Validate Conventional Commit PR title
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
-        run: |
-          python3 - <<'PY'
-          import os, re, sys
-          title = os.environ.get("PR_TITLE", "").strip()
-          pattern = r"^(feat|fix|perf|refactor|docs|style|test|build|ci|chore|revert)(\([a-zA-Z0-9._/-]+\))?!?: .+"
-          if not re.match(pattern, title):
-              print(f"[FAIL] PR 标题不符合 Conventional Commits 规范: {title!r}", file=sys.stderr)
-              print("示例: feat: 支持用户登录 / fix(auth): 修复令牌过期判断 / docs: 更新 README", file=sys.stderr)
-              sys.exit(1)
-          print(f"[PASS] PR 标题校验通过: {title}")
-          PY
+        run: python3 scripts/verify-tasks.py --check-title "$PR_TITLE"
 
       - name: Verify task docs & E2E report consistency
         env:

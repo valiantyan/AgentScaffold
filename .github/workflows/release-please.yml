@@ -13,7 +13,20 @@ jobs:
   release-please:
     runs-on: ubuntu-latest
     steps:
-      - uses: googleapis/release-please-action@v5
+      - id: rp
+        uses: googleapis/release-please-action@v5
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+      - name: Explain Actions PR permission setup on failure
+        if: failure()
+        run: |
+          cat >&2 <<'EOF'
+          [提示] 若上方报错为 "GitHub Actions is not permitted to create or approve pull requests"，
+          请在仓库 Settings -> Actions -> General -> Workflow permissions 勾选：
+            - Read and write permissions
+            - Allow GitHub Actions to create and approve pull requests
+          或在本地执行一行命令一键开启：
+            gh api -X PUT repos/${GITHUB_REPOSITORY}/actions/permissions/workflow -F default_workflow_permissions=write -F can_approve_pull_request_reviews=true
+          EOF

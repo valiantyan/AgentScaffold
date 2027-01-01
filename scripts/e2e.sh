@@ -22,24 +22,29 @@ fi
 
 mkdir -p "$TASK_DIR/evidence"
 
-HAS_E2E="$(python3 - "$REPO_ROOT/scripts" "$TASK_DIR/04-acceptance.md" <<'PY'
+PREFLIGHT_MODE="$(python3 - "$REPO_ROOT/scripts" "$TASK_DIR" <<'PY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import task_contract
-items, errors = task_contract.load_acceptance_items(Path(sys.argv[2]), "验收清单")
+
+task_dir = Path(sys.argv[2])
+errors, items, _ = task_contract.validate_task_docs(task_dir, require_report=False)
 if errors:
-    print("error")
-elif any(item.verify == "e2e" for item in items):
-    print("yes")
-else:
-    print("no")
+    print("[FAIL] 验收前置契约检查未通过（请先完成 01~04 确认/冻结并消除不一致后再运行 E2E）:", file=sys.stderr)
+    for err in errors:
+        print(f"  - {err}", file=sys.stderr)
+    sys.exit(2)
+print("yes" if any(item.verify == "e2e" for item in items) else "no")
 PY
-)"
+)" || {
+  rm -f "$TASK_DIR/evidence/e2e-results.json"
+  exit 1
+}
 
 RUNNER_RC=0
 PROJECT_RUNNER="$REPO_ROOT/scripts/e2e-project.sh"
-if [ "$HAS_E2E" = "yes" ]; then
+if [ "$PREFLIGHT_MODE" = "yes" ]; then
   if [ -x "$PROJECT_RUNNER" ]; then
     rm -f "$TASK_DIR/evidence/e2e-results.json"
     "$PROJECT_RUNNER" "$TASK_DIR" || RUNNER_RC=$?
@@ -55,6 +60,8 @@ if [ "$HAS_E2E" = "yes" ]; then
 EOF
     exit 1
   fi
+else
+  rm -f "$TASK_DIR/evidence/e2e-results.json"
 fi
 
 REPORT_RC=0

@@ -945,6 +945,11 @@ exit "$RC"
             ("pytest", "collected 0 items\n\nno tests ran in 0.01s\n"),
             ("unittest", "----------------------------------------------------------------------\nRan 0 tests in 0.000s\n\nOK\n"),
             ("js", "No tests found\n"),
+            ("vitest", " Test Files  0 passed (0)\n      Tests  0 passed (0)\n"),
+            ("desktop-runner", "[e2e-project] status=passed executed=0 passed=0 failed=0\n"),
+            ("mocha", "\n  0 passing (2ms)\n"),
+            ("tap-generic", "Done: 0 tests passed\n"),
+            ("junit-maven", "Results:\nTests run: 0, Failures: 0, Errors: 0, Skipped: 0\n"),
         ]
         for name, log_body in zero_logs:
             with self.subTest(runner=name), tempfile.TemporaryDirectory() as tmp:
@@ -958,20 +963,317 @@ exit "$RC"
 
                 verify = _run_py(VERIFY_SCRIPT, "--task", str(task_dir))
                 self.assertNotEqual(verify.returncode, 0, f"{name} verify 应拦截 0 用例空跑")
+                self.assertNotIn("不符合 <id>-<slug> 规范", verify.stderr)
                 self.assertIn("0 用例空跑特征", verify.stderr)
 
-        # Rust 多 target 输出中若既有 0 tests 又有真实执行的 >=1 tests，不应误报
+        # 多套件混合输出中若既有 0 用例又有真实执行的 >=1 用例，不应误报
+        mixed_logs = [
+            ("rust-mixed", "running 0 tests\ntest result: ok. 0 passed\nrunning 1 test\ntest e2e_ok ... ok\n"),
+            ("vitest-mixed", "      Tests  0 passed (0)\n      Tests  4 passed (4)\n"),
+            ("executed-mixed", "suiteA executed=0\nsuiteB executed=3 passed=3\n"),
+            ("mocha-mixed", "  0 passing (1ms)\n  2 passing (15ms)\n"),
+            ("junit-mixed", "Tests run: 0, Failures: 0\nTests run: 5, Failures: 0\n"),
+        ]
+        for name, mixed_body in mixed_logs:
+            with self.subTest(mixed=name), tempfile.TemporaryDirectory() as tmp:
+                task_dir = Path(tmp) / f"0002-{name}"
+                _create_valid_task(task_dir)
+                (task_dir / "evidence" / "AC-01.log").write_text(mixed_body, encoding="utf-8")
+                gen = _run_py(GENERATE_SCRIPT, str(task_dir))
+                self.assertEqual(gen.returncode, 0, gen.stderr)
+                verify = _run_py(VERIFY_SCRIPT, "--task", str(task_dir))
+                self.assertEqual(verify.returncode, 0, verify.stderr)
+
+    def test_pr_gate_blocks_old_task_blank_line_bypass_deletion_and_skip_label_tamper(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            task_dir = Path(tmp) / "0002-rust-multi-target"
-            _create_valid_task(task_dir)
-            (task_dir / "evidence" / "AC-01.log").write_text(
-                "running 0 tests\ntest result: ok. 0 passed\nrunning 1 test\ntest e2e_ok ... ok\n",
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.email", "test@example.com")
+            self._git(repo, "config", "user.name", "Tester")
+
+            old_task = repo / "docs" / "tasks" / "0001-old-feature"
+            _create_valid_task(old_task)
+            _write(repo / "src" / "app.py", "x = 1\n")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "feat: initial archived task")
+
+            # 1) 缺陷 1：修改业务代码 + 仅给历史归档任务的 03-execution-plan.md 加空行 -> 必须拦截
+            self._git(repo, "checkout", "-b", "bypass-blank-line", "main")
+            _write(repo / "src" / "app.py", "x = 2\n")
+            p3 = old_task / "03-execution-plan.md"
+            p3.write_text(p3.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "fix: try blank line bypass")
+            res_bypass = _run_py(
+                VERIFY_SCRIPT, "--pr-gate", "--base", "main", "--head", "HEAD", "--repo-root", str(repo)
+            )
+            self.assertNotEqual(res_bypass.returncode, 0)
+            self.assertIn("仅触碰了历史归档任务文档", res_bypass.stderr)
+
+            # 1b) 仅给 e2e-results.json 增加空格但未重生成更新 05-e2e-report.md -> 仍须拦截
+            e2e_json = old_task / "evidence" / "e2e-results.json"
+            e2e_json.write_text(e2e_json.read_text(encoding="utf-8") + "\n\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "fix: whitespace touch on e2e-results only")
+            res_ws = _run_py(
+                VERIFY_SCRIPT, "--pr-gate", "--base", "main", "--head", "HEAD", "--repo-root", str(repo)
+            )
+            self.assertNotEqual(res_ws.returncode, 0)
+
+            # 1c) 同任务返工并实质刷新 e2e-results.json + 05-e2e-report.md -> 合法放行
+            data = json.loads(e2e_json.read_text(encoding="utf-8"))
+            data["executed_at"] = "2026-12-30T01:00:00Z"
+            e2e_json.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            gen = _run_py(GENERATE_SCRIPT, str(old_task))
+            self.assertEqual(gen.returncode, 0, gen.stderr)
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "fix: legitimately refresh e2e evidence and report")
+            res_refresh = _run_py(
+                VERIFY_SCRIPT, "--pr-gate", "--base", "main", "--head", "HEAD", "--repo-root", str(repo)
+            )
+            self.assertEqual(res_refresh.returncode, 0, res_refresh.stderr)
+
+            # 2) 缺陷 2：带 skip-task-docs 标签但同时篡改了 docs/tasks/0001-old-feature/05-e2e-report.md -> 必须拦截
+            self._git(repo, "checkout", "-b", "skip-label-tamper", "main")
+            _write(repo / "src" / "app.py", "x = 3\n")
+            rep = old_task / "05-e2e-report.md"
+            rep.write_text(rep.read_text(encoding="utf-8") + "\ntampered\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "chore: tamper report under skip label")
+            res_tamper = _run_py(
+                VERIFY_SCRIPT,
+                "--pr-gate",
+                "--base",
+                "main",
+                "--head",
+                "HEAD",
+                "--labels",
+                "skip-task-docs",
+                "--repo-root",
+                str(repo),
+            )
+            self.assertNotEqual(res_tamper.returncode, 0)
+            self.assertIn("05-e2e-report.md", res_tamper.stderr)
+
+            # 3) 删除已归档任务的必需文件（即使带 skip-task-docs）-> 必须拦截
+            self._git(repo, "checkout", "-b", "delete-archived", "main")
+            self._git(repo, "rm", "docs/tasks/0001-old-feature/05-e2e-report.md")
+            self._git(repo, "commit", "-m", "chore: delete archived report")
+            res_del = _run_py(
+                VERIFY_SCRIPT,
+                "--pr-gate",
+                "--base",
+                "main",
+                "--head",
+                "HEAD",
+                "--labels",
+                "skip-task-docs",
+                "--repo-root",
+                str(repo),
+            )
+            self.assertNotEqual(res_del.returncode, 0)
+            self.assertIn("禁止在 PR 中删除已归档任务的必需文档", res_del.stderr)
+
+    def test_check_title_multi_scope_and_custom_exemptions(self) -> None:
+        for ok_title in (
+            "feat: 支持用户登录",
+            "fix(adb,app): 修复排版与命令构建",
+            "perf(core/v2,ui_1,net-io)!: 引入二进制多路复用帧",
+        ):
+            res = _run_py(VERIFY_SCRIPT, "--check-title", ok_title)
+            self.assertEqual(res.returncode, 0, f"标题应通过: {ok_title} -> {res.stderr}")
+
+        for bad_title in (
+            "Update README",
+            "fix(): 空作用域",
+            "fix(adb,): 尾随逗号",
+            "fix(,app): 前置逗号",
+            "feat:    ",
+        ):
+            res = _run_py(VERIFY_SCRIPT, "--check-title", bad_title)
+            self.assertNotEqual(res.returncode, 0, f"标题应拒绝: {bad_title}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.email", "test@example.com")
+            self._git(repo, "config", "user.name", "Tester")
+            _write(repo / "src" / "app.py", "x = 1\n")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "chore: init")
+
+            # 默认开源治理白名单 + .agentscaffold-exempt 自定义纯文档目录放行
+            self._git(repo, "checkout", "-b", "custom-exempt", "main")
+            _write(repo / "LICENSE", "MIT\n")
+            _write(repo / "SECURITY.md", "# Security\n")
+            _write(repo / ".agentscaffold-exempt", "# Project docs\ndocs/acceptance-checklist.md\ndocs/screenshots/\n")
+            _write(repo / "docs" / "acceptance-checklist.md", "- [x] checked\n")
+            _write(repo / "docs" / "screenshots" / "hero.txt", "img\n")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "docs: add custom exempt docs")
+            res_ok = _run_py(
+                VERIFY_SCRIPT, "--pr-gate", "--base", "main", "--head", "HEAD", "--repo-root", str(repo)
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+
+            # .agentscaffold-exempt 企图豁免受保护门禁目录或使用通配符 -> 必须拦截
+            for bad_rule in ("scripts/verify-tasks.py\n", "docs/\n", ".github/\n", "src/*\n"):
+                _write(repo / ".agentscaffold-exempt", bad_rule)
+                res_bad = _run_py(VERIFY_SCRIPT, "--all", "--repo-root", str(repo))
+                self.assertNotEqual(res_bad.returncode, 0, f"应拦截非法豁免配置: {bad_rule!r}")
+
+    def test_template_placeholders_and_e2e_preflight_fast_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp) / "repo"
+            shutil.copytree(REPO_ROOT / "docs" / "tasks" / ".templates", fake_repo / "docs" / "tasks" / ".templates")
+            (fake_repo / "scripts").mkdir(parents=True)
+            for name in ("new-task.sh", "e2e.sh", "generate-e2e-report.py", "verify-tasks.py", "task_contract.py"):
+                shutil.copy2(SCRIPTS_DIR / name, fake_repo / "scripts" / name)
+
+            proc = subprocess.run(
+                ["bash", str(fake_repo / "scripts" / "new-task.sh"), "auto", "raw-template"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            task_dir = fake_repo / "docs" / "tasks" / "0001-raw-template"
+            self.assertTrue(task_dir.is_dir())
+
+            # 仅把顶部状态改绿但保留模板尖括号占位符与未清空待决问题 -> preflight 必须拦截
+            p1 = task_dir / "01-clarification.md"
+            p1.write_text(
+                p1.read_text(encoding="utf-8")
+                .replace("Status: Draft", "Status: Confirmed")
+                .replace("Confirmed-By: TBD", "Confirmed-By: @alice")
+                .replace("Confirmed-At: YYYY-MM-DD", "Confirmed-At: 2026-12-30"),
                 encoding="utf-8",
             )
-            gen = _run_py(GENERATE_SCRIPT, str(task_dir))
-            self.assertEqual(gen.returncode, 0, gen.stderr)
-            verify = _run_py(VERIFY_SCRIPT, "--task", str(task_dir))
-            self.assertEqual(verify.returncode, 0, verify.stderr)
+            p2 = task_dir / "02-requirements.md"
+            p2.write_text(
+                p2.read_text(encoding="utf-8")
+                .replace("Status: Draft", "Status: Approved")
+                .replace("Approved-By: TBD", "Approved-By: @alice")
+                .replace("Approved-At: YYYY-MM-DD", "Approved-At: 2026-12-30"),
+                encoding="utf-8",
+            )
+            p4 = task_dir / "04-acceptance.md"
+            p4.write_text(p4.read_text(encoding="utf-8").replace("Status: Draft", "Status: Frozen"), encoding="utf-8")
+
+            marker = fake_repo / "runner-invoked.marker"
+            runner = fake_repo / "scripts" / "e2e-project.sh"
+            _write(runner, f"#!/usr/bin/env bash\ntouch '{marker}'\nexit 0\n")
+            runner.chmod(0o755)
+
+            e2e_proc = subprocess.run(
+                ["bash", str(fake_repo / "scripts" / "e2e.sh"), str(task_dir)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(e2e_proc.returncode, 0)
+            self.assertIn("模板占位", e2e_proc.stderr)
+            self.assertFalse(marker.exists(), "前置契约未通过时不得启动耗时 e2e-project.sh")
+
+    def test_evidence_budgets_secret_hygiene_duplicate_numbers_and_scaffold_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / ".git" / "info").mkdir(parents=True)
+            task_dir = repo / "docs" / "tasks" / "0008-eight"
+            _create_valid_task(task_dir)
+
+            # 1) 本地 .git/info/agentscaffold-deny 拦截私有包名且报错不回显敏感原文
+            secret_pkg = "com.private.music.wsdebug"
+            _write(repo / ".git" / "info" / "agentscaffold-deny", "private-pkg-rule :: com\\.private\\.music\\.wsdebug\n")
+            (task_dir / "evidence" / "AC-01.log").write_text(f"attached to {secret_pkg} ok\n", encoding="utf-8")
+            res_deny = _run_py(VERIFY_SCRIPT, "--all", "--repo-root", str(repo))
+            self.assertNotEqual(res_deny.returncode, 0)
+            self.assertIn("private-pkg-rule", res_deny.stderr)
+            self.assertNotIn(secret_pkg, res_deny.stderr)
+
+            # 恢复干净日志后，测试内置 GitHub Token 拦截且不回显 Token
+            fake_pat = "ghp_" + ("A1b2C3d4E5" * 4)
+            (task_dir / "evidence" / "AC-01.log").write_text(f"Authorization: {fake_pat}\n", encoding="utf-8")
+            res_pat = _run_py(VERIFY_SCRIPT, "--all", "--repo-root", str(repo))
+            self.assertNotEqual(res_pat.returncode, 0)
+            self.assertIn("GitHub Token", res_pat.stderr)
+            self.assertNotIn(fake_pat, res_pat.stderr)
+
+            # 2) 单文件体积预算拦截
+            (task_dir / "evidence" / "AC-01.log").write_text("clean log payload exceeding 16 bytes\n", encoding="utf-8")
+            gen_clean = _run_py(GENERATE_SCRIPT, str(task_dir))
+            self.assertEqual(gen_clean.returncode, 0, gen_clean.stderr)
+            budget_env = os.environ.copy()
+            budget_env["AGENTSCAFFOLD_MAX_EVIDENCE_FILE_BYTES"] = "16"
+            res_budget = subprocess.run(
+                [sys.executable, str(VERIFY_SCRIPT), "--all", "--repo-root", str(repo)],
+                capture_output=True,
+                text=True,
+                env=budget_env,
+            )
+            self.assertNotEqual(res_budget.returncode, 0)
+            self.assertIn("超过单文件预算上限", res_budget.stderr)
+
+            # 3) new-task.sh auto 跨 0008/0009 八进制陷阱递增，并拦截重复编号
+            shutil.copytree(REPO_ROOT / "docs" / "tasks" / ".templates", repo / "docs" / "tasks" / ".templates")
+            (repo / "scripts").mkdir(parents=True)
+            shutil.copy2(NEW_TASK_SCRIPT, repo / "scripts" / "new-task.sh")
+
+            p9 = subprocess.run(
+                ["bash", str(repo / "scripts" / "new-task.sh"), "auto", "ninth"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p9.returncode, 0, p9.stderr)
+            self.assertTrue((repo / "docs" / "tasks" / "0009-ninth").is_dir())
+
+            p10 = subprocess.run(
+                ["bash", str(repo / "scripts" / "new-task.sh"), "auto", "tenth"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p10.returncode, 0, p10.stderr)
+            self.assertTrue((repo / "docs" / "tasks" / "0010-tenth").is_dir())
+
+            p_dup = subprocess.run(
+                ["bash", str(repo / "scripts" / "new-task.sh"), "0009", "collision"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_dup.returncode, 0)
+            self.assertIn("已被现有目录占用", p_dup.stderr)
+
+            # verify-tasks.py --all 拦截并行合并产生的同编号目录
+            shutil.rmtree(repo / "docs" / "tasks" / "0009-ninth")
+            shutil.rmtree(repo / "docs" / "tasks" / "0010-tenth")
+            _create_valid_task(repo / "docs" / "tasks" / "0008-parallel-dup")
+            res_dup_all = _run_py(VERIFY_SCRIPT, "--all", "--repo-root", str(repo))
+            self.assertNotEqual(res_dup_all.returncode, 0)
+            self.assertIn("存在重复的任务编号 0008", res_dup_all.stderr)
+
+            # 4) --sync-scaffold 与 --check-scaffold 12 锁定文件同步与篡改检测
+            downstream = Path(tmp) / "downstream"
+            downstream.mkdir()
+            sync_ok = _run_py(
+                VERIFY_SCRIPT, "--sync-scaffold", str(REPO_ROOT), "--repo-root", str(downstream)
+            )
+            self.assertEqual(sync_ok.returncode, 0, sync_ok.stderr)
+            check_ok = _run_py(
+                downstream / "scripts" / "verify-tasks.py",
+                "--check-scaffold",
+                str(REPO_ROOT),
+                "--repo-root",
+                str(downstream),
+            )
+            self.assertEqual(check_ok.returncode, 0, check_ok.stderr)
+
+            ds_verify = downstream / "scripts" / "verify-tasks.py"
+            ds_verify.write_text(ds_verify.read_text(encoding="utf-8") + "\n# local drift\n", encoding="utf-8")
+            check_drift = _run_py(
+                VERIFY_SCRIPT, "--check-scaffold", str(REPO_ROOT), "--repo-root", str(downstream)
+            )
+            self.assertNotEqual(check_drift.returncode, 0)
+            self.assertIn("scripts/verify-tasks.py（内容不一致）", check_drift.stderr)
 
     @staticmethod
     def _git(cwd: Path, *args: str) -> None:
